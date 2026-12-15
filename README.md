@@ -48,7 +48,9 @@ python bot.py --test-send "/data/data/com.termux/files/usr/tmp/opencode/uploads/
 
 ## GitHub Actions: бесплатная проверка раз в 5 минут
 
-Workflow `.github/workflows/check-schedule.yml` запускается по расписанию GitHub (cron UTC, примерно раз в 5 минут) и вручную через **Actions → Check VK schedule → Run workflow**. Он запускает только `python bot.py --check-once`, то есть завершается после одной проверки; бесконечный цикл Termux в Actions не запускается. GitHub может задержать плановый запуск.
+Workflow `.github/workflows/check-schedule.yml` запускается по расписанию GitHub (cron UTC, примерно раз в 5 минут) и вручную через **Actions → Check VK schedule → Run workflow**. Обычные запуски запускают только `python bot.py --check-once`, то есть завершаются после одной проверки; бесконечный цикл Termux в Actions не запускается. GitHub может задержать плановый запуск.
+
+При ручном запуске есть параметр `send_latest_test`, выключенный по умолчанию. Если включить его, workflow выполнит `python bot.py --send-latest-test`: просмотрит стену с новых постов, отправит самое свежее найденное расписание группы 180Им в `CHAT_ID` и завершится. В этом режиме `state.json` не читается и не изменяется, а шаг проверки/коммита состояния пропускается. Плановые запуски всегда остаются обычными и не используют этот тестовый режим.
 
 1. Создайте GitHub-репозиторий с видимостью **Public**. Для публичного репозитория GitHub Actions доступны бесплатно без расходования лимита минут. Помните, что весь код, workflow и `state.json` будут видны всем.
 2. Загрузите содержимое `telegram_schedule_bot` в корень репозитория: `bot.py`, `requirements.txt`, `state.json`, папки `fonts/`, `tests/` и `.github/workflows/`. Не включайте `.env`, реальные DOCX или вложения с расписанием.

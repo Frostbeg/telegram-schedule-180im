@@ -1,9 +1,11 @@
 import io
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from docx import Document
 
-from bot import extract_docx_schedule
+from bot import extract_docx_schedule, send_latest_schedule_test
 
 
 class ScheduleParsingTests(unittest.TestCase):
@@ -29,6 +31,26 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual(date, "11.12.2026")
         self.assertEqual([lesson[0] for lesson in lessons], ["3", "4"])
         self.assertEqual([lesson[2] for lesson in lessons], ["47", "32"])
+
+    def test_latest_schedule_test_does_not_read_or_write_state(self):
+        posts = [{"id": 13}, {"id": 12}, {"id": 11}]
+        parsed = {
+            13: ("", []),
+            12: ("12.12.2026", [["3", "Физика", "47"]]),
+            11: ("11.12.2026", [["1", "Математика", "32"]]),
+        }
+        with (
+            patch("bot.vk_wall", return_value=posts),
+            patch("bot.extract_post_schedule", side_effect=lambda post: parsed[post["id"]]),
+            patch("bot.render_png", return_value=Path("preview.png")) as render,
+            patch("bot.send_telegram") as send,
+            patch("bot.load_last", side_effect=AssertionError("state must not be read")),
+            patch("bot.save_last", side_effect=AssertionError("state must not be written")),
+        ):
+            send_latest_schedule_test()
+
+        render.assert_called_once_with(parsed[12][1], 12, "12.12.2026")
+        send.assert_called_once_with(Path("preview.png"), posts[1])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      send_latest_test:
+        description: "Send the latest VK schedule to the test chat without using state.json"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,7 +38,16 @@ jobs:
       - name: Run parser tests
         run: python -m unittest discover -s tests -v
 
+      - name: Send latest schedule to test chat
+        if: github.event_name == 'workflow_dispatch' && inputs.send_latest_test
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python bot.py --send-latest-test
+
       - name: Check VK wall once
+        if: github.event_name != 'workflow_dispatch' || !inputs.send_latest_test
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}

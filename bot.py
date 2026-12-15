@@ -25,9 +25,9 @@ def env(name):
     return value
 
 
-def vk_wall():
+def vk_wall(count=100, offset=0):
     group = os.getenv("VK_GROUP", "bsk_raspisanie").strip().removeprefix("@")
-    params = {"domain": group, "count": 30, "filter": "owner", "access_token": env("VK_TOKEN"), "v": "5.199"}
+    params = {"domain": group, "count": count, "offset": offset, "filter": "owner", "access_token": env("VK_TOKEN"), "v": "5.199"}
     for attempt in range(3):
         try:
             response = requests.get(f"{API}/wall.get", params=params, timeout=30)
@@ -230,7 +230,7 @@ def send_telegram(path, post):
     except requests.RequestException:
         raise RuntimeError("Telegram network request failed") from None
     if not response.ok:
-        detail = " ".join(response.text.split()).replace(token, "[REDACTED]")
+        detail = redact_secrets(" ".join(response.text.split()))
         raise RuntimeError(f"Telegram HTTP {response.status_code}: {detail}")
     try:
         result = response.json()
@@ -238,7 +238,7 @@ def send_telegram(path, post):
         raise RuntimeError(f"Telegram HTTP {response.status_code}: invalid JSON response") from None
     if not result.get("ok"):
         detail = " ".join(str(result.get("description", "Telegram API error")).split())
-        detail = detail.replace(token, "[REDACTED]")
+        detail = redact_secrets(detail)
         raise RuntimeError(f"Telegram HTTP {response.status_code}: {detail}")
 
 
@@ -282,6 +282,25 @@ def check_once():
             process_post(post)
 
 
+def send_latest_schedule_test():
+    """Find the newest schedule in the public wall and send it without touching state."""
+    offset = 0
+    while True:
+        posts = sorted(vk_wall(count=100, offset=offset), key=lambda item: item["id"], reverse=True)
+        if not posts:
+            LOG.info("No VK post with a 180Им schedule was found")
+            return
+        for post in posts:
+            date, rows = extract_post_schedule(post)
+            if not rows:
+                continue
+            image = render_png(rows, post["id"], date)
+            send_telegram(image, post)
+            LOG.info("Sent latest 180Им schedule from VK post %s", post["id"])
+            return
+        offset += len(posts)
+
+
 def main():
     interval = max(1, int(os.getenv("POLL_INTERVAL_SECONDS", "10")))
     last_id = load_last()
@@ -309,8 +328,11 @@ def main():
 
 def safe_error(exc):
     """Only return sanitized message text for top-level logs."""
-    message = str(exc)
-    for name in ("VK_TOKEN", "TG_TOKEN"):
+    return redact_secrets(str(exc))
+
+
+def redact_secrets(message):
+    for name in ("VK_TOKEN", "TG_TOKEN", "CHAT_ID"):
         secret = os.getenv(name)
         if secret:
             message = message.replace(secret, "[REDACTED]")
@@ -321,6 +343,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--test-send", metavar="DOCX", help="Send schedule from this DOCX once; do not poll VK or access state.json")
     parser.add_argument("--check-once", action="store_true", help="Check VK once, process new posts, and exit")
+    parser.add_argument("--send-latest-test", action="store_true", help="Send latest schedule found on VK once; do not read or modify state.json")
     args = parser.parse_args()
     try:
         if args.test_send:
@@ -332,6 +355,8 @@ if __name__ == "__main__":
             LOG.info("Test image sent for 180Им, date=%s", schedule_date or "unknown")
         elif args.check_once:
             check_once()
+        elif args.send_latest_test:
+            send_latest_schedule_test()
         else:
             main()
     except Exception as exc:
