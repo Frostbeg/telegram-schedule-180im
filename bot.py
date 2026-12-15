@@ -58,22 +58,58 @@ def convert_doc_to_docx(content):
     if not soffice:
         raise RuntimeError("Legacy .doc schedule requires LibreOffice (soffice)")
     with tempfile.TemporaryDirectory(prefix="schedule-doc-") as temp_dir:
-        source = Path(temp_dir) / "schedule.doc"
+        work_dir = Path(temp_dir)
+        source = work_dir / "schedule.doc"
+        profile = work_dir / "lo-profile"
         source.write_bytes(content)
+        profile.mkdir()
+        profile_uri = profile.as_uri()
         try:
             result = subprocess.run(
-                [soffice, "--headless", "--convert-to", "docx", "--outdir", temp_dir, str(source)],
+                [
+                    soffice,
+                    f"-env:UserInstallation={profile_uri}",
+                    "--headless",
+                    "--nologo",
+                    "--nodefault",
+                    "--nolockcheck",
+                    "--nofirststartwizard",
+                    "--convert-to",
+                    "docx:Office Open XML Text",
+                    "--outdir",
+                    str(work_dir),
+                    str(source),
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=90,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            raise RuntimeError("LibreOffice failed to convert .doc schedule") from None
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("LibreOffice conversion timed out after 90 seconds") from None
+        except OSError:
+            raise RuntimeError("LibreOffice could not be started") from None
         converted = source.with_suffix(".docx")
         if result.returncode != 0 or not converted.is_file():
-            raise RuntimeError("LibreOffice failed to convert .doc schedule")
+            diagnostic = safe_lo_diagnostic(result, work_dir)
+            details = f"; detail: {diagnostic}" if diagnostic else ""
+            raise RuntimeError(
+                f"LibreOffice conversion failed (exit={result.returncode}, "
+                f"output_created={converted.is_file()}, input_bytes={len(content)}{details})"
+            )
         return converted.read_bytes()
+
+
+def safe_lo_diagnostic(result, temp_dir):
+    """Keep useful converter diagnostics while removing paths, URLs and secrets."""
+    raw = result.stderr or result.stdout or b""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    raw = raw.replace(str(temp_dir), "[TEMP]")
+    raw = re.sub(r"https?://\S+", "[URL]", raw)
+    raw = re.sub(r"(?i)\b(?:VK_TOKEN|TG_TOKEN|CHAT_ID)\s*[=:]\s*\S+", "[ENV REDACTED]", raw)
+    raw = redact_secrets(" ".join(raw.split()))
+    return raw[:400]
 
 
 def attachment_docx(post):
@@ -91,7 +127,21 @@ def attachment_docx(post):
                     raise RuntimeError(f"VK document HTTP {r.status_code}")
             except requests.RequestException:
                 raise RuntimeError("VK document download failed") from None
-            return convert_doc_to_docx(r.content) if extension == "doc" else r.content
+            content = r.content
+            if not content:
+                raise RuntimeError(f"VK {extension} document download returned an empty file")
+            content_type = r.headers.get("Content-Type", "unknown").split(";", 1)[0].strip().lower()
+            safe_type = content_type if re.fullmatch(r"[a-z0-9.+/-]{1,80}", content_type) else "unrecognized"
+            LOG.info("VK attachment downloaded: type=%s content_type=%s bytes=%s",
+                     extension, safe_type, len(content))
+            if extension == "doc":
+                if content.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+                    raise RuntimeError(
+                        f"VK .doc download was not a Word file (HTTP {r.status_code}, "
+                        f"content_type={safe_type}, bytes={len(content)})"
+                    )
+                return convert_doc_to_docx(content)
+            return content
     return None
 
 

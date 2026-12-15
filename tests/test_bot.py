@@ -1,11 +1,14 @@
 import io
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
 
-from bot import convert_doc_to_docx, extract_docx_schedule, send_latest_schedule_test
+from bot import convert_doc_to_docx, extract_docx_schedule, safe_lo_diagnostic, send_latest_schedule_test
 
 
 class ScheduleParsingTests(unittest.TestCase):
@@ -71,7 +74,67 @@ class ScheduleParsingTests(unittest.TestCase):
 
         self.assertEqual(result, b"converted-docx")
         self.assertIn("--convert-to", run.call_args.args[0])
-        self.assertIn("docx", run.call_args.args[0])
+        self.assertTrue(any("docx" in arg.lower() for arg in run.call_args.args[0]))
+
+    def test_converter_diagnostics_redact_urls_and_all_credentials(self):
+        private_dir = Path("/tmp/private-schedule")
+        diagnostic = (
+            f"failed {private_dir}/schedule.doc https://vk.example/secret "
+            "VK_TOKEN=vk-secret TG_TOKEN=tg-secret CHAT_ID=-100123"
+        ).encode()
+        result = type("Result", (), {"stderr": diagnostic, "stdout": b""})()
+        with patch.dict(
+            "os.environ",
+            {"VK_TOKEN": "vk-secret", "TG_TOKEN": "tg-secret", "CHAT_ID": "-100123"},
+        ):
+            safe = safe_lo_diagnostic(result, private_dir)
+
+        self.assertNotIn(str(private_dir), safe)
+        self.assertNotIn("https://", safe)
+        self.assertNotIn("vk-secret", safe)
+        self.assertNotIn("tg-secret", safe)
+        self.assertNotIn("-100123", safe)
+        self.assertNotIn("VK_TOKEN", safe)
+        self.assertNotIn("TG_TOKEN", safe)
+        self.assertNotIn("CHAT_ID", safe)
+        self.assertIn("[URL]", safe)
+        self.assertIn("[ENV REDACTED]", safe)
+
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice is installed in GitHub Actions, not required for local DOCX-only development")
+    def test_libreoffice_converts_real_legacy_doc_round_trip(self):
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        with tempfile.TemporaryDirectory(prefix="lo-roundtrip-") as temp_dir:
+            folder = Path(temp_dir)
+            source_docx = folder / "source.docx"
+            original = Document()
+            original.add_paragraph("Расписание 16.12.2026")
+            original.save(source_docx)
+            profile = folder / "profile"
+            profile.mkdir()
+            result = subprocess.run(
+                [
+                    soffice,
+                    f"-env:UserInstallation={profile.as_uri()}",
+                    "--headless",
+                    "--convert-to",
+                    "doc",
+                    "--outdir",
+                    str(folder),
+                    str(source_docx),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=90,
+                check=False,
+            )
+            legacy_doc = folder / "source.doc"
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(legacy_doc.is_file())
+
+            converted = convert_doc_to_docx(legacy_doc.read_bytes())
+            restored = Document(io.BytesIO(converted))
+            self.assertIn("Расписание 16.12.2026", restored.paragraphs[0].text)
 
 
 if __name__ == "__main__":
