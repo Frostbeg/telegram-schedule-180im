@@ -1,121 +1,41 @@
-name: Check VK schedule
-
+name: Diagnose VK document
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
-    inputs:
-      send_latest_test:
-        description: "Send the latest VK schedule to the test chat without using state.json"
-        required: false
-        type: boolean
-        default: false
-
 permissions:
-  contents: write
-
-concurrency:
-  group: schedule-check
-  cancel-in-progress: false
-
+  contents: read
 jobs:
-  check:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: true
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v4
         with:
           python-version: "3.12"
-
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-
-      - name: Detect legacy DOC candidates
-        id: legacy-doc
+      - run: pip install requests
+      - name: Inspect post and file safely
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
-          SEND_LATEST_TEST: ${{ inputs.send_latest_test || false }}
         run: |
-          python - <<'PY'
-          import os
-          from bot import attachment_extension, is_schedule_candidate, load_last, vk_wall
-
-          if os.getenv("SEND_LATEST_TEST", "").lower() == "true":
-              posts = vk_wall(count=40)
-          else:
-              boundary = load_last()
-              posts = []
-              offset = 0
-              while boundary:
-                  page = vk_wall(count=20, offset=offset)
-                  if not page:
-                      break
-                  posts.extend(post for post in page if post["id"] > boundary)
-                  if any(post["id"] <= boundary and not post.get("is_pinned") for post in page) or len(page) < 20:
-                      break
-                  offset += len(page)
-
-          if os.getenv("SEND_LATEST_TEST", "").lower() == "true":
-              posts = sorted(
-                  (post for post in posts if is_schedule_candidate(post)),
-                  key=lambda post: (post.get("date", 0), post["id"]),
-                  reverse=True,
-              )[:2]
-
-          needs = any(
-              is_schedule_candidate(post)
-              and any(
-                  attachment_extension(doc) == "doc"
-                  for attachment in post.get("attachments", [])
-                  if (doc := attachment.get("doc"))
-              )
-              for post in posts
-          )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"needed={'true' if needs else 'false'}\n")
-          PY
-
-      - name: Ensure LibreOffice is available for legacy DOC files
-        if: steps.legacy-doc.outputs.needed == 'true'
-        run: |
-          if ! command -v soffice >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends libreoffice-writer
-          fi
-
-      - name: Run parser tests
-        run: python -m unittest discover -s tests -v
-
-      - name: Send latest schedule to test chat
-        if: github.event_name == 'workflow_dispatch' && inputs.send_latest_test
-        env:
-          VK_TOKEN: ${{ secrets.VK_TOKEN }}
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python bot.py --send-latest-test
-
-      - name: Check VK wall once
-        if: github.event_name != 'workflow_dispatch' || !inputs.send_latest_test
-        env:
-          VK_TOKEN: ${{ secrets.VK_TOKEN }}
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: |
-          set +e
-          python bot.py --check-once
-          status=$?
-          set -e
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Update schedule bot state"
-            git push
-          fi
-          exit "$status"
+          python - <<'CODE'
+          import os, requests, io, zipfile
+          try:
+              data = requests.get('https://api.vk.com/method/wall.get', params={'domain':'bsk_raspisanie','count':40,'filter':'owner','access_token':os.environ['VK_TOKEN'],'v':'5.199'}, timeout=30).json()
+              post = next(p for p in data['response']['items'] if p['id']==1189)
+              docs = [a['doc'] for a in post.get('attachments',[]) if 'doc' in a]
+              print('post=1189 documents=',len(docs))
+              for doc in docs:
+                  print('metadata extension=',str(doc.get('ext',''))[:12], 'metadata bytes=',doc.get('size'), 'url_present=',bool(doc.get('url')))
+                  if not doc.get('url'): continue
+                  r=requests.get(doc['url'],timeout=30)
+                  b=r.content
+                  print('http=',r.status_code,'bytes=',len(b),'content-type=',r.headers.get('Content-Type','').split(';')[0], 'signature_hex=',b[:16].hex(),'redirects=',len(r.history))
+                  print('zip=',zipfile.is_zipfile(io.BytesIO(b)), 'ole=',b.startswith(bytes.fromhex('d0cf11e0a1b11ae1')), 'html=',b.lstrip().lower().startswith((b'<html',b'<!doctype html')))
+                  if zipfile.is_zipfile(io.BytesIO(b)):
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          names=z.namelist()
+                          print('zip_entries=',len(names),'ooxml_content_types=', '[Content_Types].xml' in names,'ooxml_document=', 'word/document.xml' in names,'odf_mimetype=', 'mimetype' in names,'html_files=',sum(n.lower().endswith(('.html','.htm')) for n in names),'docx_files=',sum(n.lower().endswith('.docx') for n in names),'doc_files=',sum(n.lower().endswith('.doc') for n in names),'pdf_files=',sum(n.lower().endswith('.pdf') for n in names))
+                          print('zip_extensions=', sorted(set(n.rsplit('.',1)[-1].lower() for n in names if '.' in n and '/' not in n.rsplit('.',1)[-1]))[:20])
+          except Exception as e:
+              print('diagnostic_failed_type=',type(e).__name__)
+              raise SystemExit(1)
+          CODE
