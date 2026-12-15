@@ -53,13 +53,14 @@ def vk_wall(count=100, offset=0):
 
 
 def convert_doc_to_docx(content):
-    """Convert legacy binary DOC to DOCX using LibreOffice's headless CLI."""
+    """Convert legacy DOC or Word-compatible HTML to DOCX with an isolated LO profile."""
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
         raise RuntimeError("Legacy .doc schedule requires LibreOffice (soffice)")
+    input_format = "html" if is_html_document(content) else "doc"
     with tempfile.TemporaryDirectory(prefix="schedule-doc-") as temp_dir:
         work_dir = Path(temp_dir)
-        source = work_dir / "schedule.doc"
+        source = work_dir / f"schedule.{input_format}"
         profile = work_dir / "lo-profile"
         source.write_bytes(content)
         profile.mkdir()
@@ -100,6 +101,11 @@ def convert_doc_to_docx(content):
         return converted.read_bytes()
 
 
+def is_html_document(content):
+    prefix = content[:512].decode("utf-8-sig", errors="ignore").lstrip().lower()
+    return prefix.startswith(("<!doctype html", "<html"))
+
+
 def safe_lo_diagnostic(result, temp_dir):
     """Keep useful converter diagnostics while removing paths, URLs and secrets."""
     raw = result.stderr or result.stdout or b""
@@ -132,14 +138,10 @@ def attachment_docx(post):
                 raise RuntimeError(f"VK {extension} document download returned an empty file")
             content_type = r.headers.get("Content-Type", "unknown").split(";", 1)[0].strip().lower()
             safe_type = content_type if re.fullmatch(r"[a-z0-9.+/-]{1,80}", content_type) else "unrecognized"
-            LOG.info("VK attachment downloaded: type=%s content_type=%s bytes=%s",
-                     extension, safe_type, len(content))
+            input_format = "html-word" if extension == "doc" and is_html_document(content) else extension
+            LOG.info("VK attachment downloaded: type=%s format=%s content_type=%s bytes=%s",
+                     extension, input_format, safe_type, len(content))
             if extension == "doc":
-                if content.lstrip().lower().startswith((b"<!doctype html", b"<html")):
-                    raise RuntimeError(
-                        f"VK .doc download was not a Word file (HTTP {r.status_code}, "
-                        f"content_type={safe_type}, bytes={len(content)})"
-                    )
                 return convert_doc_to_docx(content)
             return content
     return None
@@ -216,6 +218,19 @@ def extract_post_schedule(post):
     if content:
         return extract_docx_schedule(content)
     return "", extract_group(post)
+
+
+def schedule_date_hint(post):
+    """Read only schedule/date hints from public post text and attachment titles."""
+    hints = [post.get("text", "")]
+    for attachment in post.get("attachments", []):
+        doc = attachment.get("doc", {})
+        hints.append(str(doc.get("title", "")))
+    combined = " ".join(hints)
+    if not re.search(r"расписан|180\s*Им", combined, re.IGNORECASE):
+        return ""
+    match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", combined)
+    return match.group() if match else ""
 
 
 def render_png(rows, post_id, date=""):
@@ -389,16 +404,36 @@ def send_latest_schedule_test(max_posts=500):
         if not posts:
             break
         for post in posts:
-            date, rows = extract_post_schedule(post)
-            if not rows:
-                continue
+            parse_error = None
             try:
-                schedule_date = datetime.strptime(date, "%d.%m.%Y") if date else datetime.min
-            except ValueError:
-                schedule_date = datetime.min
+                date, rows = extract_post_schedule(post)
+            except Exception as exc:
+                parse_error = exc
+                date = ""
+                rows = []
+            hint = schedule_date_hint(post) if not rows else ""
+            if not rows and not hint:
+                if parse_error:
+                    LOG.warning("Skipping unreadable post %s: %s", post["id"], safe_error(parse_error))
+                continue
+            if not rows:
+                date = date or hint
+                # Keep an unreadable but dated schedule as a blocker so an older file
+                # is never sent as if it were the newest schedule.
+                candidate = {"date": date, "rows": [], "post": post}
+                try:
+                    schedule_date = datetime.strptime(date, "%d.%m.%Y")
+                except ValueError:
+                    schedule_date = datetime.min
+            else:
+                candidate = {"date": date, "rows": rows, "post": post}
+                try:
+                    schedule_date = datetime.strptime(date, "%d.%m.%Y") if date else datetime.min
+                except ValueError:
+                    schedule_date = datetime.min
             # Date wins; VK post ID is a deterministic tie-breaker for same-day schedules.
             if latest is None or (schedule_date, post["id"]) > (latest_date, latest["post"]["id"]):
-                latest = {"date": date, "rows": rows, "post": post}
+                latest = candidate
                 latest_date = schedule_date
         scanned += len(posts)
         offset += len(posts)
@@ -407,6 +442,10 @@ def send_latest_schedule_test(max_posts=500):
     if latest is None:
         LOG.info("No VK post with a 180Им schedule was found in the latest %s posts", scanned)
         return
+    if not latest["rows"]:
+        raise RuntimeError(
+            f"Newest schedule for {latest['date']} could not be extracted; refusing to send an older schedule"
+        )
     image = render_png(latest["rows"], latest["post"]["id"], latest["date"])
     send_telegram(image, latest["post"])
     LOG.info("Sent latest-dated 180Им schedule from VK post %s (%s; checked %s posts)",

@@ -136,6 +136,25 @@ class ScheduleParsingTests(unittest.TestCase):
             restored = Document(io.BytesIO(converted))
             self.assertIn("Расписание 16.12.2026", restored.paragraphs[0].text)
 
+    @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
+                         "LibreOffice is installed in GitHub Actions")
+    def test_libreoffice_imports_word_html_saved_with_doc_extension(self):
+        html_schedule = """<!DOCTYPE html>
+        <html><head><meta charset="utf-8"></head><body>
+        <p>Расписание занятий на 16.12.2026</p>
+        <table border="1">
+          <tr><td>#</td><td>179с</td><td>180Им</td><td>190н</td></tr>
+          <tr><td></td><td>Дисциплина</td><td>Дисциплина</td><td>Ауд.</td></tr>
+          <tr><td>3</td><td></td><td>Физика</td><td>47</td></tr>
+        </table></body></html>""".encode("utf-8")
+
+        converted = convert_doc_to_docx(html_schedule)
+        date, lessons = extract_docx_schedule(converted)
+
+        self.assertEqual(date, "16.12.2026")
+        self.assertEqual([lesson[0] for lesson in lessons], ["3"])
+        self.assertEqual(lessons[0][2], "47")
+
 
 if __name__ == "__main__":
     unittest.main()
