@@ -5,8 +5,13 @@ import logging
 import os
 import re
 import argparse
+from datetime import datetime
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from docx import Document
@@ -47,18 +52,46 @@ def vk_wall(count=100, offset=0):
             time.sleep(pause)
 
 
+def convert_doc_to_docx(content):
+    """Convert legacy binary DOC to DOCX using LibreOffice's headless CLI."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        raise RuntimeError("Legacy .doc schedule requires LibreOffice (soffice)")
+    with tempfile.TemporaryDirectory(prefix="schedule-doc-") as temp_dir:
+        source = Path(temp_dir) / "schedule.doc"
+        source.write_bytes(content)
+        try:
+            result = subprocess.run(
+                [soffice, "--headless", "--convert-to", "docx", "--outdir", temp_dir, str(source)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=90,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise RuntimeError("LibreOffice failed to convert .doc schedule") from None
+        converted = source.with_suffix(".docx")
+        if result.returncode != 0 or not converted.is_file():
+            raise RuntimeError("LibreOffice failed to convert .doc schedule")
+        return converted.read_bytes()
+
+
 def attachment_docx(post):
+    """Download a DOCX attachment or convert a legacy DOC attachment to DOCX."""
     for attachment in post.get("attachments", []):
         doc = attachment.get("doc", {})
         url = doc.get("url", "")
-        if url and (doc.get("ext", "").lower() == "docx" or url.lower().split("?")[0].endswith(".docx")):
+        extension = str(doc.get("ext", "")).lower().lstrip(".")
+        if extension not in ("doc", "docx"):
+            extension = Path(urlparse(url).path).suffix.lower().lstrip(".")
+        if url and extension in ("doc", "docx"):
             try:
                 r = requests.get(url, timeout=60)
                 if not r.ok:
                     raise RuntimeError(f"VK document HTTP {r.status_code}")
             except requests.RequestException:
                 raise RuntimeError("VK document download failed") from None
-            return r.content
+            return convert_doc_to_docx(r.content) if extension == "doc" else r.content
     return None
 
 
@@ -78,8 +111,20 @@ def extract_docx_schedule(content, group="180Им"):
     """Read this timetable's repeating group-column layout (number, subject, room)."""
     document = Document(io.BytesIO(content))
     date = ""
-    for paragraph in document.paragraphs:
-        match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", paragraph.text)
+    date_sources = [paragraph.text for paragraph in document.paragraphs]
+    date_sources.extend(
+        cell.text
+        for table in document.tables
+        for row in table.rows
+        for cell in row.cells
+    )
+    date_sources.extend(
+        paragraph.text
+        for section in document.sections
+        for paragraph in section.header.paragraphs + section.footer.paragraphs
+    )
+    for text in date_sources:
+        match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", text)
         if match:
             date = match.group()
             break
@@ -282,23 +327,40 @@ def check_once():
             process_post(post)
 
 
-def send_latest_schedule_test():
-    """Find the newest schedule in the public wall and send it without touching state."""
+def send_latest_schedule_test(max_posts=500):
+    """Find the newest-dated schedule in the recent wall and send without touching state."""
     offset = 0
-    while True:
-        posts = sorted(vk_wall(count=100, offset=offset), key=lambda item: item["id"], reverse=True)
+    scanned = 0
+    latest = None
+    latest_date = datetime.min
+    while scanned < max_posts:
+        page_size = min(100, max_posts - scanned)
+        posts = sorted(vk_wall(count=page_size, offset=offset), key=lambda item: item["id"], reverse=True)
         if not posts:
-            LOG.info("No VK post with a 180Им schedule was found")
-            return
+            break
         for post in posts:
             date, rows = extract_post_schedule(post)
             if not rows:
                 continue
-            image = render_png(rows, post["id"], date)
-            send_telegram(image, post)
-            LOG.info("Sent latest 180Им schedule from VK post %s", post["id"])
-            return
+            try:
+                schedule_date = datetime.strptime(date, "%d.%m.%Y") if date else datetime.min
+            except ValueError:
+                schedule_date = datetime.min
+            # Date wins; VK post ID is a deterministic tie-breaker for same-day schedules.
+            if latest is None or (schedule_date, post["id"]) > (latest_date, latest["post"]["id"]):
+                latest = {"date": date, "rows": rows, "post": post}
+                latest_date = schedule_date
+        scanned += len(posts)
         offset += len(posts)
+        if len(posts) < page_size:
+            break
+    if latest is None:
+        LOG.info("No VK post with a 180Им schedule was found in the latest %s posts", scanned)
+        return
+    image = render_png(latest["rows"], latest["post"]["id"], latest["date"])
+    send_telegram(image, latest["post"])
+    LOG.info("Sent latest-dated 180Им schedule from VK post %s (%s; checked %s posts)",
+             latest["post"]["id"], latest["date"] or "date unknown", scanned)
 
 
 def main():

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from docx import Document
 
-from bot import extract_docx_schedule, send_latest_schedule_test
+from bot import convert_doc_to_docx, extract_docx_schedule, send_latest_schedule_test
 
 
 class ScheduleParsingTests(unittest.TestCase):
@@ -32,16 +32,21 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual([lesson[0] for lesson in lessons], ["3", "4"])
         self.assertEqual([lesson[2] for lesson in lessons], ["47", "32"])
 
-    def test_latest_schedule_test_does_not_read_or_write_state(self):
-        posts = [{"id": 13}, {"id": 12}, {"id": 11}]
-        parsed = {
-            13: ("", []),
-            12: ("12.12.2026", [["3", "Физика", "47"]]),
-            11: ("11.12.2026", [["1", "Математика", "32"]]),
-        }
+    def test_selects_newer_schedule_from_second_page_without_touching_state(self):
+        first_page = [{"id": post_id} for post_id in range(500, 400, -1)]
+        second_page = [{"id": 400}]
+        newer = ("16.12.2026", [["3", "Физика", "47"]])
+        older = ("11.12.2026", [["1", "Математика", "32"]])
+        def parsed(post):
+            if post["id"] == 500:
+                return older
+            if post["id"] == 400:
+                return newer
+            return "", []
+
         with (
-            patch("bot.vk_wall", return_value=posts),
-            patch("bot.extract_post_schedule", side_effect=lambda post: parsed[post["id"]]),
+            patch("bot.vk_wall", side_effect=[first_page, second_page]) as wall,
+            patch("bot.extract_post_schedule", side_effect=parsed),
             patch("bot.render_png", return_value=Path("preview.png")) as render,
             patch("bot.send_telegram") as send,
             patch("bot.load_last", side_effect=AssertionError("state must not be read")),
@@ -49,8 +54,24 @@ class ScheduleParsingTests(unittest.TestCase):
         ):
             send_latest_schedule_test()
 
-        render.assert_called_once_with(parsed[12][1], 12, "12.12.2026")
-        send.assert_called_once_with(Path("preview.png"), posts[1])
+        render.assert_called_once_with(newer[1], 400, "16.12.2026")
+        send.assert_called_once_with(Path("preview.png"), second_page[0])
+        self.assertEqual(wall.call_count, 2)
+
+    def test_legacy_doc_conversion_uses_libreoffice_headless(self):
+        def create_converted_docx(command, **_kwargs):
+            Path(command[-1]).with_suffix(".docx").write_bytes(b"converted-docx")
+            return type("Result", (), {"returncode": 0})()
+
+        with (
+            patch("bot.shutil.which", return_value="/usr/bin/soffice"),
+            patch("bot.subprocess.run", side_effect=create_converted_docx) as run,
+        ):
+            result = convert_doc_to_docx(b"legacy-doc")
+
+        self.assertEqual(result, b"converted-docx")
+        self.assertIn("--convert-to", run.call_args.args[0])
+        self.assertIn("docx", run.call_args.args[0])
 
 
 if __name__ == "__main__":

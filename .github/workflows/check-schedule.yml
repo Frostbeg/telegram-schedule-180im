@@ -35,6 +35,13 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Ensure LibreOffice is available for legacy DOC files
+        run: |
+          if ! command -v soffice >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libreoffice-writer
+          fi
+
       - name: Run parser tests
         run: python -m unittest discover -s tests -v
 
