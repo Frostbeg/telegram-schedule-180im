@@ -1,0 +1,7 @@
+.env
+*.pyc
+*.docx
+*.doc
+__pycache__/
+.venv/
+output/
