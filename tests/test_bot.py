@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -125,6 +126,15 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual(document_format(data.getvalue()), "docx")
         with self.assertRaisesRegex(RuntimeError, "not DOC"):
             extract_docx_schedule(b"not-a-docx")
+
+    def test_ole_doc_with_embedded_zip_is_not_mistaken_for_docx(self):
+        embedded = io.BytesIO()
+        with zipfile.ZipFile(embedded, "w") as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("embedded.xml", "<data/>")
+        content = bytes.fromhex("D0CF11E0A1B11AE1") + b"\0" * 512 + embedded.getvalue()
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(content)))
+        self.assertEqual(document_format(content), "doc")
 
     def test_html_content_with_doc_extension_is_recognized_from_content(self):
         html = b"<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.0//EN'><html><body><p>Schedule</p></body></html>"

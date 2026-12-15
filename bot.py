@@ -161,6 +161,10 @@ def attachment_extension(doc):
 
 def document_format(content):
     """Identify supported document content independently of VK extension and MIME."""
+    # OLE documents may contain an embedded ZIP that zipfile.is_zipfile sees.
+    # The outer file signature, not an embedded archive, determines the format.
+    if content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+        return "doc"
     if zipfile.is_zipfile(io.BytesIO(content)):
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -170,8 +174,6 @@ def document_format(content):
         except (OSError, zipfile.BadZipFile):
             pass
         raise RuntimeError("invalid DOCX package")
-    if content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
-        return "doc"
     if is_html_document(content):
         lowered = content[:8192].decode("utf-8-sig", errors="ignore").lower()
         if re.search(r"<title>\s*(error|access denied|sign in|login)|captcha|file not found|document not found", lowered):
