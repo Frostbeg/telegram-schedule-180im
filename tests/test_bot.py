@@ -8,7 +8,14 @@ from unittest.mock import patch
 
 from docx import Document
 
-from bot import convert_doc_to_docx, extract_docx_schedule, safe_lo_diagnostic, send_latest_schedule_test
+from bot import (
+    convert_doc_to_docx,
+    document_format,
+    extract_docx_schedule,
+    resolve_schedule_date,
+    safe_lo_diagnostic,
+    send_latest_schedule_test,
+)
 
 
 class ScheduleParsingTests(unittest.TestCase):
@@ -35,9 +42,13 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual([lesson[0] for lesson in lessons], ["3", "4"])
         self.assertEqual([lesson[2] for lesson in lessons], ["47", "32"])
 
-    def test_selects_newer_schedule_from_second_page_without_touching_state(self):
-        first_page = [{"id": post_id} for post_id in range(500, 400, -1)]
-        second_page = [{"id": 400}]
+    def test_selects_newer_schedule_without_touching_state(self):
+        first_page = [
+            {"id": 500, "date": 200, "text": "Расписание 180Им",
+             "attachments": [{"doc": {"title": "11.12.2026.docx", "ext": "docx"}}]},
+            {"id": 400, "date": 100, "text": "Расписание 180Им",
+             "attachments": [{"doc": {"title": "16.12.2026.docx", "ext": "docx"}}]},
+        ]
         newer = ("16.12.2026", [["3", "Физика", "47"]])
         older = ("11.12.2026", [["1", "Математика", "32"]])
         def parsed(post):
@@ -45,10 +56,9 @@ class ScheduleParsingTests(unittest.TestCase):
                 return older
             if post["id"] == 400:
                 return newer
-            return "", []
 
         with (
-            patch("bot.vk_wall", side_effect=[first_page, second_page]) as wall,
+            patch("bot.vk_wall", return_value=first_page) as wall,
             patch("bot.extract_post_schedule", side_effect=parsed),
             patch("bot.render_png", return_value=Path("preview.png")) as render,
             patch("bot.send_telegram") as send,
@@ -58,8 +68,69 @@ class ScheduleParsingTests(unittest.TestCase):
             send_latest_schedule_test()
 
         render.assert_called_once_with(newer[1], 400, "16.12.2026")
-        send.assert_called_once_with(Path("preview.png"), second_page[0])
-        self.assertEqual(wall.call_count, 2)
+        send.assert_called_once_with(Path("preview.png"), first_page[1])
+        wall.assert_called_once_with(count=40)
+
+    def test_latest_search_stops_on_newer_candidate_error(self):
+        posts = [
+            {"id": 400, "date": 200, "text": "Расписание 180Им",
+             "attachments": [{"doc": {"title": "16.12.2026.doc", "ext": "doc"}}]},
+            {"id": 300, "date": 100, "text": "Расписание 180Им",
+             "attachments": [{"doc": {"title": "11.12.2026.docx", "ext": "docx"}}]},
+        ]
+        with (
+            patch("bot.vk_wall", return_value=posts),
+            patch("bot.extract_post_schedule", side_effect=RuntimeError("download failed")),
+            patch("bot.send_telegram") as send,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "post 400"):
+                send_latest_schedule_test()
+        send.assert_not_called()
+
+    def test_ordinary_check_pages_until_state_boundary_and_processes_in_order(self):
+        newer = [{"id": post_id} for post_id in range(30, 10, -1)]
+        boundary = [{"id": post_id} for post_id in range(10, 0, -1)]
+        processed = []
+        with (
+            patch("bot.load_last", return_value=10),
+            patch("bot.vk_wall", side_effect=[newer, boundary]) as wall,
+            patch("bot.process_post", side_effect=lambda post: processed.append(post["id"])),
+        ):
+            from bot import check_once
+            check_once()
+        self.assertEqual(processed, list(range(11, 31)))
+        self.assertEqual(wall.call_args_list[0].kwargs, {"count": 20, "offset": 0})
+        self.assertEqual(wall.call_args_list[1].kwargs, {"count": 20, "offset": 20})
+
+    def test_date_2052_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "implausible schedule year"):
+            resolve_schedule_date("Расписание.docx", "26.02.2052", "", 123)
+
+    def test_conflicting_schedule_dates_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "conflicting schedule dates"):
+            resolve_schedule_date("Расписание 16.12.2026.docx", "11.12.2026", "", 123)
+
+    def test_filename_date_precedes_document_and_post_when_equal(self):
+        self.assertEqual(
+            resolve_schedule_date("Расписание 16.12.2026.docx", "16.12.2026",
+                                 "Расписание группы 180Им на 16.12.2026", 123),
+            "16.12.2026",
+        )
+
+    def test_docx_is_validated_as_ooxml_zip(self):
+        data = io.BytesIO()
+        doc = Document()
+        doc.add_paragraph("Расписание 16.12.2026")
+        doc.save(data)
+        self.assertEqual(document_format(data.getvalue()), "docx")
+        with self.assertRaisesRegex(RuntimeError, "not DOC"):
+            extract_docx_schedule(b"not-a-docx")
+
+    def test_html_content_with_doc_extension_is_recognized_from_content(self):
+        html = b"<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.0//EN'><html><body><p>Schedule</p></body></html>"
+        self.assertEqual(document_format(html), "html")
+        with self.assertRaisesRegex(RuntimeError, "error or login"):
+            document_format(b"<html><head><title>Login</title></head><body>Please sign in</body></html>")
 
     def test_legacy_doc_conversion_uses_libreoffice_headless(self):
         def create_converted_docx(command, **_kwargs):
@@ -99,6 +170,21 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertNotIn("CHAT_ID", safe)
         self.assertIn("[URL]", safe)
         self.assertIn("[ENV REDACTED]", safe)
+
+    def test_doc_conversion_failure_is_safe(self):
+        failed = type("Result", (), {
+            "returncode": 1,
+            "stdout": b"",
+            "stderr": b"failed /tmp/private https://example.invalid/a?token=hidden",
+        })()
+        with (
+            patch("bot.shutil.which", return_value="/usr/bin/soffice"),
+            patch("bot.subprocess.run", return_value=failed),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "LibreOffice conversion failed") as caught:
+                convert_doc_to_docx(b"legacy-doc")
+        self.assertNotIn("example.invalid", str(caught.exception))
+        self.assertNotIn("hidden", str(caught.exception))
 
     @unittest.skipUnless(shutil.which("soffice") or shutil.which("libreoffice"),
                          "LibreOffice is installed in GitHub Actions, not required for local DOCX-only development")

@@ -21,6 +21,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -35,7 +36,53 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
+      - name: Detect legacy DOC candidates
+        id: legacy-doc
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          SEND_LATEST_TEST: ${{ inputs.send_latest_test || false }}
+        run: |
+          python - <<'PY'
+          import os
+          from bot import attachment_extension, is_schedule_candidate, load_last, vk_wall
+
+          if os.getenv("SEND_LATEST_TEST", "").lower() == "true":
+              posts = vk_wall(count=40)
+          else:
+              boundary = load_last()
+              posts = []
+              offset = 0
+              while boundary:
+                  page = vk_wall(count=20, offset=offset)
+                  if not page:
+                      break
+                  posts.extend(post for post in page if post["id"] > boundary)
+                  if any(post["id"] <= boundary and not post.get("is_pinned") for post in page) or len(page) < 20:
+                      break
+                  offset += len(page)
+
+          if os.getenv("SEND_LATEST_TEST", "").lower() == "true":
+              posts = sorted(
+                  (post for post in posts if is_schedule_candidate(post)),
+                  key=lambda post: (post.get("date", 0), post["id"]),
+                  reverse=True,
+              )[:2]
+
+          needs = any(
+              is_schedule_candidate(post)
+              and any(
+                  attachment_extension(doc) == "doc"
+                  for attachment in post.get("attachments", [])
+                  if (doc := attachment.get("doc"))
+              )
+              for post in posts
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"needed={'true' if needs else 'false'}\n")
+          PY
+
       - name: Ensure LibreOffice is available for legacy DOC files
+        if: steps.legacy-doc.outputs.needed == 'true'
         run: |
           if ! command -v soffice >/dev/null 2>&1; then
             sudo apt-get update -qq

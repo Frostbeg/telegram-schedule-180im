@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -83,27 +84,28 @@ def convert_doc_to_docx(content):
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=90,
+                timeout=45,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            raise RuntimeError("LibreOffice conversion timed out after 90 seconds") from None
+            raise RuntimeError("LibreOffice conversion timed out after 45 seconds") from None
         except OSError:
             raise RuntimeError("LibreOffice could not be started") from None
         converted = source.with_suffix(".docx")
-        if result.returncode != 0 or not converted.is_file():
+        if result.returncode != 0 or not converted.is_file() or converted.stat().st_size == 0:
             diagnostic = safe_lo_diagnostic(result, work_dir)
             details = f"; detail: {diagnostic}" if diagnostic else ""
             raise RuntimeError(
                 f"LibreOffice conversion failed (exit={result.returncode}, "
-                f"output_created={converted.is_file()}, input_bytes={len(content)}{details})"
+                f"output_valid={converted.is_file() and converted.stat().st_size > 0}, "
+                f"input_bytes={len(content)}{details})"
             )
         return converted.read_bytes()
 
 
 def is_html_document(content):
     prefix = content[:512].decode("utf-8-sig", errors="ignore").lstrip().lower()
-    return prefix.startswith(("<!doctype html", "<html"))
+    return bool(re.match(r"(?:<!doctype\s+html\b|<html\b)", prefix))
 
 
 def safe_lo_diagnostic(result, temp_dir):
@@ -123,12 +125,10 @@ def attachment_docx(post):
     for attachment in post.get("attachments", []):
         doc = attachment.get("doc", {})
         url = doc.get("url", "")
-        extension = str(doc.get("ext", "")).lower().lstrip(".")
-        if extension not in ("doc", "docx"):
-            extension = Path(urlparse(url).path).suffix.lower().lstrip(".")
+        extension = attachment_extension(doc)
         if url and extension in ("doc", "docx"):
             try:
-                r = requests.get(url, timeout=60)
+                r = requests.get(url, timeout=20)
                 if not r.ok:
                     raise RuntimeError(f"VK document HTTP {r.status_code}")
             except requests.RequestException:
@@ -138,13 +138,48 @@ def attachment_docx(post):
                 raise RuntimeError(f"VK {extension} document download returned an empty file")
             content_type = r.headers.get("Content-Type", "unknown").split(";", 1)[0].strip().lower()
             safe_type = content_type if re.fullmatch(r"[a-z0-9.+/-]{1,80}", content_type) else "unrecognized"
-            input_format = "html-word" if extension == "doc" and is_html_document(content) else extension
+            actual_format = document_format(content)
+            input_format = "html-word" if actual_format == "html" else actual_format
             LOG.info("VK attachment downloaded: type=%s format=%s content_type=%s bytes=%s",
                      extension, input_format, safe_type, len(content))
-            if extension == "doc":
+            if actual_format == "doc":
                 return convert_doc_to_docx(content)
-            return content
+            if actual_format == "docx":
+                return content
+            if actual_format == "html":
+                return convert_doc_to_docx(content)
+            raise RuntimeError("unsupported attachment content")
     return None
+
+
+def attachment_extension(doc):
+    extension = str(doc.get("ext", "")).lower().lstrip(".")
+    if extension not in ("doc", "docx"):
+        extension = Path(urlparse(doc.get("url", "")).path).suffix.lower().lstrip(".")
+    return extension
+
+
+def document_format(content):
+    """Identify supported document content independently of VK extension and MIME."""
+    if zipfile.is_zipfile(io.BytesIO(content)):
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                names = set(archive.namelist())
+            if "[Content_Types].xml" in names and "word/document.xml" in names:
+                return "docx"
+        except (OSError, zipfile.BadZipFile):
+            pass
+        raise RuntimeError("invalid DOCX package")
+    if content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+        return "doc"
+    if is_html_document(content):
+        lowered = content[:8192].decode("utf-8-sig", errors="ignore").lower()
+        if re.search(r"<title>\s*(error|access denied|sign in|login)|captcha|file not found|document not found", lowered):
+            raise RuntimeError("download returned an HTML error or login page")
+        if "<body" in lowered and ("<table" in lowered or "<p" in lowered):
+            return "html"
+        raise RuntimeError("download returned an HTML page, not a document")
+    raise RuntimeError("attachment content is not DOC, DOCX, or Word HTML")
 
 
 def docx_rows(content):
@@ -161,25 +196,24 @@ def docx_rows(content):
 
 def extract_docx_schedule(content, group="180Им"):
     """Read this timetable's repeating group-column layout (number, subject, room)."""
+    if document_format(content) != "docx":
+        raise RuntimeError("invalid DOCX package")
     document = Document(io.BytesIO(content))
-    date = ""
     date_sources = [paragraph.text for paragraph in document.paragraphs]
-    date_sources.extend(
-        cell.text
-        for table in document.tables
-        for row in table.rows
-        for cell in row.cells
-    )
     date_sources.extend(
         paragraph.text
         for section in document.sections
         for paragraph in section.header.paragraphs + section.footer.paragraphs
     )
+    document_dates = []
     for text in date_sources:
-        match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", text)
-        if match:
-            date = match.group()
-            break
+        try:
+            document_dates.extend(dates_in_text(text))
+        except RuntimeError as exc:
+            raise RuntimeError(f"document date: {exc}") from None
+    if len(set(document_dates)) > 1:
+        raise RuntimeError("conflicting schedule dates in document")
+    date = document_dates[0] if document_dates else ""
     target = re.sub(r"\s+", "", group).casefold()
     for table in document.tables:
         if not table.rows:
@@ -215,22 +249,63 @@ def extract_group(post):
 def extract_post_schedule(post):
     """Return date and group rows, downloading a DOCX attachment at most once."""
     content = attachment_docx(post)
+    title = next(
+        (str(a.get("doc", {}).get("title", "")) for a in post.get("attachments", [])
+         if a.get("doc")),
+        "",
+    )
     if content:
-        return extract_docx_schedule(content)
-    return "", extract_group(post)
+        document_date, rows = extract_docx_schedule(content)
+        return resolve_schedule_date(title, document_date, post.get("text", ""), post["id"]), rows
+    rows = extract_group(post)
+    return resolve_schedule_date(title, "", post.get("text", ""), post["id"]), rows
 
 
-def schedule_date_hint(post):
-    """Read only schedule/date hints from public post text and attachment titles."""
-    hints = [post.get("text", "")]
-    for attachment in post.get("attachments", []):
-        doc = attachment.get("doc", {})
-        hints.append(str(doc.get("title", "")))
-    combined = " ".join(hints)
-    if not re.search(r"расписан|180\s*Им", combined, re.IGNORECASE):
-        return ""
-    match = re.search(r"\d{1,2}\.\d{1,2}\.\d{4}", combined)
-    return match.group() if match else ""
+def dates_in_text(text):
+    values = []
+    for match in re.finditer(r"(?<!\d)\d{1,2}\.\d{1,2}\.\d{4}(?!\d)", text):
+        raw = match.group()
+        try:
+            parsed = datetime.strptime(raw, "%d.%m.%Y")
+        except ValueError:
+            raise RuntimeError("invalid schedule date")
+        if not 2020 <= parsed.year <= 2035:
+            raise RuntimeError("implausible schedule year")
+        values.append(parsed.strftime("%d.%m.%Y"))
+    return values
+
+
+def resolve_schedule_date(filename, document_date, post_text, post_id):
+    sources = []
+    try:
+        text_sources = [("filename", filename), ("document", document_date)]
+        if re.search(r"расписан|180\s*Им", post_text, re.I):
+            text_sources.append(("post", post_text))
+        for label, text in text_sources:
+            found = dates_in_text(str(text))
+            if label == "post" and len(set(found)) > 1:
+                raise RuntimeError("ambiguous post date")
+            if label != "post" and len(set(found)) > 1:
+                raise RuntimeError(f"multiple dates in {label}")
+            if found:
+                sources.extend((label, value) for value in set(found))
+        distinct = {value for _, value in sources}
+        if len(distinct) > 1:
+            raise RuntimeError("conflicting schedule dates")
+        return next((value for label, value in sources if label == "filename"), None) or (
+            next((value for label, value in sources if label == "document"), None)
+            or next((value for label, value in sources if label == "post"), "")
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"post {post_id} date: {exc}") from None
+
+
+def is_schedule_candidate(post):
+    text = post.get("text", "")
+    docs = [a.get("doc", {}) for a in post.get("attachments", []) if a.get("doc")]
+    if docs:
+        return bool(re.search(r"расписан|180\s*Им", text + " " + " ".join(str(d.get("title", "")) for d in docs), re.I))
+    return bool(re.search(r"расписан.{0,80}180\s*Им|180\s*Им.{0,80}расписан", text, re.I))
 
 
 def render_png(rows, post_id, date=""):
@@ -365,8 +440,14 @@ def save_last(post_id):
 
 def process_post(post, persist=True):
     """Process a single wall post. Persist its ID only after processing/send succeeds."""
+    if not is_schedule_candidate(post):
+        if persist:
+            save_last(post["id"])
+        return
     date, rows = extract_post_schedule(post)
     if rows:
+        if not date:
+            raise RuntimeError(f"post {post['id']} date: schedule date not found")
         image = render_png(rows, post["id"], date)
         send_telegram(image, post)
         LOG.info("Sent schedule from VK post %s", post["id"])
@@ -378,78 +459,80 @@ def process_post(post, persist=True):
 
 def check_once():
     """One bounded VK check; suitable for scheduled CI jobs."""
-    posts = sorted(vk_wall(), key=lambda item: item["id"])
     last_id = load_last()
     if last_id == 0:
+        posts = vk_wall(count=100)
         if posts:
             save_last(max(item["id"] for item in posts))
             LOG.info("Initial wall baseline saved; existing posts skipped")
         else:
             LOG.info("Wall is empty; nothing to process")
         return
-    for post in posts:
-        if post["id"] > last_id:
-            process_post(post)
-
-
-def send_latest_schedule_test(max_posts=500):
-    """Find the newest-dated schedule in the recent wall and send without touching state."""
     offset = 0
-    scanned = 0
-    latest = None
-    latest_date = datetime.min
-    while scanned < max_posts:
-        page_size = min(100, max_posts - scanned)
-        posts = sorted(vk_wall(count=page_size, offset=offset), key=lambda item: item["id"], reverse=True)
+    pending = {}
+    while True:
+        posts = vk_wall(count=20, offset=offset)
         if not posts:
             break
         for post in posts:
-            parse_error = None
-            try:
-                date, rows = extract_post_schedule(post)
-            except Exception as exc:
-                parse_error = exc
-                date = ""
-                rows = []
-            hint = schedule_date_hint(post) if not rows else ""
-            if not rows and not hint:
-                if parse_error:
-                    LOG.warning("Skipping unreadable post %s: %s", post["id"], safe_error(parse_error))
-                continue
-            if not rows:
-                date = date or hint
-                # Keep an unreadable but dated schedule as a blocker so an older file
-                # is never sent as if it were the newest schedule.
-                candidate = {"date": date, "rows": [], "post": post}
-                try:
-                    schedule_date = datetime.strptime(date, "%d.%m.%Y")
-                except ValueError:
-                    schedule_date = datetime.min
-            else:
-                candidate = {"date": date, "rows": rows, "post": post}
-                try:
-                    schedule_date = datetime.strptime(date, "%d.%m.%Y") if date else datetime.min
-                except ValueError:
-                    schedule_date = datetime.min
-            # Date wins; VK post ID is a deterministic tie-breaker for same-day schedules.
-            if latest is None or (schedule_date, post["id"]) > (latest_date, latest["post"]["id"]):
-                latest = candidate
-                latest_date = schedule_date
-        scanned += len(posts)
-        offset += len(posts)
-        if len(posts) < page_size:
+            if post["id"] > last_id:
+                pending[post["id"]] = post
+        if any(item["id"] <= last_id and not item.get("is_pinned") for item in posts) or len(posts) < 20:
             break
+        offset += len(posts)
+    processed = 0
+    for post_id in sorted(pending):
+        process_post(pending[post_id])
+        last_id = post_id
+        processed += 1
+    LOG.info("Ordinary check complete: processed=%s last_post_id=%s", processed, last_id)
+
+
+def send_latest_schedule_test(max_posts=40, max_downloads=2, time_limit=150):
+    """Inspect recent post metadata first and download only the newest candidates."""
+    started = time.monotonic()
+    posts = vk_wall(count=max_posts)
+    all_candidates = [post for post in posts if is_schedule_candidate(post)]
+    all_candidates.sort(key=lambda item: (item.get("date", 0), item["id"]), reverse=True)
+    candidates = all_candidates[:max_downloads]
+    if not candidates:
+        LOG.info("Latest schedule search: posts=%s candidates=0 downloads=0 elapsed=%.1fs",
+                 len(posts), time.monotonic() - started)
+        raise RuntimeError(f"no schedule candidate in latest {len(posts)} posts")
+    latest = None
+    downloads = 0
+    for post in candidates:
+        if time.monotonic() - started >= time_limit:
+            LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=timeout",
+                      len(posts), len(all_candidates), downloads, post["id"])
+            raise RuntimeError(f"post {post['id']} search: time limit reached")
+        downloads += int(any(
+            a.get("doc", {}).get("url") and attachment_extension(a["doc"]) in ("doc", "docx")
+            for a in post.get("attachments", [])
+        ))
+        try:
+            date, rows = extract_post_schedule(post)
+        except Exception as exc:
+            stage = "date" if "date:" in str(exc) or "schedule date" in str(exc) else "download-or-parse"
+            LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=%s",
+                      len(posts), len(all_candidates), downloads, post["id"], stage)
+            raise RuntimeError(f"post {post['id']} {stage}: {safe_error(exc)}") from None
+        if not rows or not date:
+            LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=parse",
+                      len(posts), len(all_candidates), downloads, post["id"])
+            raise RuntimeError(f"post {post['id']} parse: group, date, or lessons not found")
+        candidate_date = datetime.strptime(date, "%d.%m.%Y")
+        if latest is None or (candidate_date, post.get("date", 0), post["id"]) > (
+            latest["parsed_date"], latest["post"].get("date", 0), latest["post"]["id"]
+        ):
+            latest = {"date": date, "parsed_date": candidate_date, "rows": rows, "post": post}
     if latest is None:
-        LOG.info("No VK post with a 180Им schedule was found in the latest %s posts", scanned)
-        return
-    if not latest["rows"]:
-        raise RuntimeError(
-            f"Newest schedule for {latest['date']} could not be extracted; refusing to send an older schedule"
-        )
+        raise RuntimeError(f"no valid schedule among {len(candidates)} candidates")
     image = render_png(latest["rows"], latest["post"]["id"], latest["date"])
     send_telegram(image, latest["post"])
-    LOG.info("Sent latest-dated 180Им schedule from VK post %s (%s; checked %s posts)",
-             latest["post"]["id"], latest["date"] or "date unknown", scanned)
+    elapsed = time.monotonic() - started
+    LOG.info("Latest schedule sent: posts=%s candidates=%s downloads=%s post=%s date=%s elapsed=%.1fs",
+             len(posts), len(all_candidates), downloads, latest["post"]["id"], latest["date"], elapsed)
 
 
 def main():
