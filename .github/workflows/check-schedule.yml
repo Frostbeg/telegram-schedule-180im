@@ -12,12 +12,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
+      - name: Install LibreOffice
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libreoffice-writer
       - name: Inspect post and file safely
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
         run: |
           python - <<'CODE'
-          import os, requests, io, zipfile
+          import os, requests, io, zipfile, subprocess, tempfile
+          from pathlib import Path
           try:
               data = requests.get('https://api.vk.com/method/wall.get', params={'domain':'bsk_raspisanie','count':40,'filter':'owner','access_token':os.environ['VK_TOKEN'],'v':'5.199'}, timeout=30).json()
               post = next(p for p in data['response']['items'] if p['id']==1189)
@@ -30,6 +33,13 @@ jobs:
                   b=r.content
                   print('http=',r.status_code,'bytes=',len(b),'content-type=',r.headers.get('Content-Type','').split(';')[0], 'signature_hex=',b[:16].hex(),'redirects=',len(r.history))
                   print('zip=',zipfile.is_zipfile(io.BytesIO(b)), 'ole=',b.startswith(bytes.fromhex('d0cf11e0a1b11ae1')), 'html=',b.lstrip().lower().startswith((b'<html',b'<!doctype html')))
+                  if b.startswith(bytes.fromhex('d0cf11e0a1b11ae1')):
+                      with tempfile.TemporaryDirectory() as d:
+                          src=Path(d)/'schedule.doc'
+                          src.write_bytes(b)
+                          result=subprocess.run(['soffice', '-env:UserInstallation='+ (Path(d)/'profile').as_uri(), '--headless', '--convert-to', 'docx:Office Open XML Text', '--outdir', d, str(src)], capture_output=True, timeout=45)
+                          output=src.with_suffix('.docx')
+                          print('conversion_exit=',result.returncode,'output_exists=',output.is_file(),'output_bytes=',output.stat().st_size if output.is_file() else 0,'output_is_zip=',zipfile.is_zipfile(output) if output.is_file() else False)
                   if zipfile.is_zipfile(io.BytesIO(b)):
                       with zipfile.ZipFile(io.BytesIO(b)) as z:
                           names=z.namelist()
