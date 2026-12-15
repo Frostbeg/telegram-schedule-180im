@@ -8,12 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from bot import (
     convert_doc_to_docx,
     document_format,
     extract_docx_schedule,
+    lesson_entries,
     render_png,
     resolve_schedule_date,
     safe_lo_diagnostic,
@@ -22,6 +23,14 @@ from bot import (
 
 
 class ScheduleParsingTests(unittest.TestCase):
+    def test_subgroups_keep_their_rooms_and_ambiguous_text(self):
+        subject = "1.Физика ЛПЗ Жупиков А. В. 2.Информатика ПЗ Степанищева С. А."
+        self.assertEqual(lesson_entries(subject, "36 43а"), [
+            ("Физика ЛПЗ", "1 подгр. · Жупиков А. В.", "36"),
+            ("Информатика ПЗ", "2 подгр. · Степанищева С. А.", "43а"),
+        ])
+        self.assertEqual(lesson_entries(subject, "спортзал 2"), [(subject, "", "спортзал 2")])
+
     def test_render_shows_pair_times_and_breaks_for_four_consecutive_lessons(self):
         rows = [
             ["3", "Проектирование многоэтажных зданий Вострикова Н. К.", "4"],
@@ -29,10 +38,23 @@ class ScheduleParsingTests(unittest.TestCase):
             ["5", "1.Физика ЛПЗ Жупиков А. В. 2.Информатика ПЗ Степанищева С. А.", "36 43а"],
             ["6", "1.Информатика Жупикова Н. В. 2.Физика ЛПЗ Щербаков М. А.", "42 47"],
         ]
-        image_path = render_png(rows, "render-test-times", "15.12.2026")
+        labels = []
+        original = ImageDraw.ImageDraw.text
+
+        def record(draw, xy, text, *args, **kwargs):
+            labels.append(text)
+            return original(draw, xy, text, *args, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", record):
+            image_path = render_png(rows, "render-test-times", "15.12.2026")
         try:
             with Image.open(image_path) as image:
-                self.assertEqual(image.size, (720, 1170))
+                self.assertEqual(image.width, 1080)
+                image.verify()
+            self.assertIn("Вторник · 11:10 → 15:40", labels)
+            self.assertEqual(labels.count("Перемена 10 мин"), 3)
+            self.assertIn("6 пара", labels)
+            self.assertIn("43а", labels)
         finally:
             image_path.unlink(missing_ok=True)
 

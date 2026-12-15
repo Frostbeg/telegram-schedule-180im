@@ -310,6 +310,26 @@ def is_schedule_candidate(post):
     return bool(re.search(r"расписан.{0,80}180\s*Им|180\s*Им.{0,80}расписан", text, re.I))
 
 
+def lesson_entries(subject, room):
+    """Pair numbered subgroups with rooms only when the mapping is unambiguous."""
+    split = re.fullmatch(r"1\.\s*(.+?)\s+2\.\s*(.+)", subject)
+    rooms = room.split()
+    if split:
+        if len(rooms) != 2 or not all(re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", r) for r in rooms):
+            return [(subject, "", room)]
+        parts = zip(split.groups(), rooms)
+    else:
+        parts = [(subject, room)]
+    entries = []
+    for index, (text, location) in enumerate(parts, 1):
+        teacher = re.fullmatch(r"(.+?)\s+([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)", text)
+        title, detail = teacher.groups() if teacher else (text, "")
+        if split:
+            detail = f"{index} подгр." + (f" · {detail}" if detail else "")
+        entries.append((title, detail, location))
+    return entries
+
+
 def render_png(rows, post_id, date=""):
     output = Path(__file__).parent / "output"
     output.mkdir(exist_ok=True)
@@ -319,15 +339,14 @@ def render_png(rows, post_id, date=""):
     for required_font in (display_path, body_path):
         if not required_font.is_file():
             raise FileNotFoundError(f"Required project font is missing: {required_font}")
-    title_font = ImageFont.truetype(str(display_path), 43)
-    eyebrow_font = ImageFont.truetype(str(body_path), 18)
-    pair_font = ImageFont.truetype(str(display_path), 31)
-    body_font = ImageFont.truetype(str(body_path), 27)
-    small_font = ImageFont.truetype(str(body_path), 19)
-    time_font = ImageFont.truetype(str(body_path), 16)
-    width, pad, break_height = 720, 30, 34
-    content_width = width - 2 * pad
-    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    def display(size):
+        return ImageFont.truetype(str(display_path), size)
+
+    def body(size):
+        return ImageFont.truetype(str(body_path), size)
+
+    time_font, subject_font, detail_font = display(42), body(49), body(38)
+    ink, paper, orange, muted = "#121316", "#f4f0e8", "#ff5a1f", "#625c51"
     lesson_times = {
         "1": "08:30–09:30",
         "2": "09:40–10:40",
@@ -338,104 +357,115 @@ def render_png(rows, post_id, date=""):
         "7": "15:50–16:50",
         "8": "17:00–18:00",
     }
-    break_minutes = {"1": 10, "2": 30, "3": 10, "4": 10, "5": 10, "6": 10, "7": 10, "8": 10}
-
     def wrap(text, font, max_width):
-        words = text.split()
         lines, current = [], ""
-        for word in words:
+        for word in text.split():
             candidate = f"{current} {word}".strip()
-            if current and probe.textbbox((0, 0), candidate, font=font)[2] > max_width:
+            if current and font.getlength(candidate) > max_width:
                 lines.append(current)
                 current = word
             else:
                 current = candidate
+            while font.getlength(current) > max_width:
+                cut = next(i for i in range(1, len(current)+1) if font.getlength(current[:i]) > max_width)
+                lines.append(current[:cut-1])
+                current = current[cut-1:]
         if current:
             lines.append(current)
-        return lines or [""]
+        return lines
 
-    lesson_layout = []
+    layout = []
+    height = 664
     for row in rows:
-        number = row[0] if len(row) > 0 else ""
-        subject = row[1] if len(row) > 1 else "Пара"
-        room = row[2] if len(row) > 2 and row[2].strip() not in ("", "-", "—") else "ауд. не указана"
-        wrapped = wrap(subject, body_font, content_width - 148)
-        lesson_layout.append((number, room, wrapped, lesson_times.get(str(number).strip(), "")))
+        number = str(row[0]).strip().lstrip("0") if len(row) > 1 else ""
+        subject = row[1] if len(row) > 1 else row[0]
+        room = row[2].strip() if len(row) > 2 else ""
+        if room in ("", "-", "—"):
+            room = "—"
+        gap = None
+        if layout and number in lesson_times and layout[-1][0] in lesson_times:
+            previous = layout[-1][0]
+            if int(number) == int(previous) + 1:
+                gap = 30 if previous == "2" else 10
+        entries = []
+        for title, detail, location in lesson_entries(subject, room):
+            badge_font = time_font if time_font.getlength(location) <= 180 else body(34)
+            badge_w = max(133, min(245, int(badge_font.getlength(location)) + 24))
+            lines = wrap(title, subject_font, 768 - badge_w)
+            notes = wrap(detail, detail_font, 768 - badge_w)
+            rooms = wrap(location, badge_font, badge_w - 12)
+            text_h = len(lines)*56 + (12 + len(notes)*46 if notes else 0)
+            entry_h = max(text_h, 82 + 39*(len(rooms)-1))
+            entries.append((lines, notes, rooms, badge_font, badge_w, entry_h))
+        content_h = sum(entry[-1] for entry in entries) + 34*(len(entries)-1)
+        block_h = max(162, content_h)
+        layout.append((number, gap, entries, content_h, block_h))
+        height += (117 if gap else 45) + block_h
 
-    header_height = 240
-    ticker_height = 52
-    height = header_height + ticker_height
-    for number, _, lines, _ in lesson_layout:
-        height += 112 + len(lines) * 38
-        if str(number).strip() in break_minutes:
-            height += break_height
-    height += 28
-    image = Image.new("RGB", (width, height), "#f4f0e8")
+    image = Image.new("RGB", (1080, height + 52), paper)
     draw = ImageDraw.Draw(image)
-    # Editorial blueprint header in the reference site's ink / paper / orange palette.
-    for yy in range(header_height):
-        draw.line((0, yy, width, yy), fill="#121316")
-    for xx in range(0, width, 72):
-        draw.line((xx, 0, xx, header_height), fill="#292a2d", width=1)
-    draw.text((pad, 24), "БСК  /  РАСПИСАНИЕ ЗАНЯТИЙ", font=eyebrow_font, fill="#a9a49a")
-    draw.line((pad, 59, width - pad, 59), fill="#414144", width=1)
-    draw.text((pad - 3, 79), "180Им", font=title_font, fill="#f4f0e8")
-    # Orange rule and date block echo the site's high-contrast accent system.
-    draw.rectangle((pad, 157, pad + 76, 165), fill="#ff5a1f")
-    date_label = date or "Новая публикация VK"
-    draw.text((pad, 178), date_label, font=small_font, fill="#f4f0e8")
-    count_text = f"{len(lesson_layout):02d} ПАРЫ"
-    count_width = draw.textbbox((0, 0), count_text, font=eyebrow_font)[2]
-    draw.text((width - pad - count_width, 181), count_text, font=eyebrow_font, fill="#a9a49a")
-    draw.text((pad, 216), "ГРУППА · УЧЕБНОЕ РАСПИСАНИЕ", font=eyebrow_font, fill="#a9a49a")
+    assets = Path(__file__).parent / "assets"
+    with Image.open(assets / "bsk-header.png") as header:
+        image.paste(header, (0, 0))
+    draw.rectangle((0, 122, 1080, 576), fill=ink)
+    for x in range(0, 1080, 88):
+        draw.line((x, 122, x, 575), "#202125", 2)
+    for y in range(122, 576, 88):
+        draw.line((0, y, 1080, y), "#202125", 2)
+    with Image.open(assets / "bsk-floor.png") as floor:
+        count = len(layout)
+        step = min(64, 212 // max(count-1, 1))
+        for i in reversed(range(count)):
+            image.paste(floor, (703, 254 + i*step - (count-1)*step//2), floor)
+    draw.text((49, 249), "180Им", paper, display(128), anchor="lm")
+    label, day = "Расписание", ""
+    if date:
+        dt = datetime.strptime(date, "%d.%m.%Y")
+        months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+        label = f"{dt.day} {months[dt.month-1]}"
+        day = "Понедельник Вторник Среда Четверг Пятница Суббота Воскресенье".split()[dt.weekday()]
+    date_font = display(55)
+    draw.text((54, 383), label, orange, date_font, anchor="lm")
+    draw.line((54, 431, 54+date_font.getlength(label), 431), orange, 7)
+    if layout and layout[0][0] in lesson_times and layout[-1][0] in lesson_times:
+        start = lesson_times[layout[0][0]].split("–")[0]
+        end = lesson_times[layout[-1][0]].split("–")[1]
+        day = (day + " · " if day else "") + f"{start} → {end}"
+    draw.text((54, 497), day, paper, body(39), anchor="lm")
+    draw.rectangle((0, 576, 1080, 663), fill=orange, outline=ink, width=3)
+    for x, text in [(51, "ВРЕМЯ"), (242, "ДИСЦИПЛИНА"), (930, "АУД.")]:
+        draw.text((x, 620), text, ink, body(34), anchor="lm", stroke_width=1)
 
-    ticker_y = header_height
-    draw.rectangle((0, ticker_y, width, ticker_y + ticker_height), fill="#ff5a1f")
-    draw.text((pad, ticker_y + 13), "ПАРЫ  /  АУДИТОРИИ  /  ДИСЦИПЛИНЫ", font=eyebrow_font, fill="#121316")
-    star_x, star_y = width - 48, ticker_y + 26
-    for dx, dy in ((0, 15), (15, 0), (11, 11), (11, -11)):
-        draw.line((star_x - dx, star_y - dy, star_x + dx, star_y + dy), fill="#121316", width=3)
-
-    y = header_height + ticker_height
-    for number, room, lines, lesson_time in lesson_layout:
-        card_height = 112 + len(lines) * 38
-        draw.rectangle((0, y, width, y + card_height), fill="#faf8f3" if int(number) % 2 else "#e8e1d4")
-        draw.line((0, y, width, y), fill="#121316", width=2)
-        pair_number = f"{int(number):02d}" if str(number).isdigit() else str(number)
-        draw.text((pad, y + 22), pair_number, font=pair_font, fill="#ff5a1f", stroke_width=1, stroke_fill="#121316")
-        draw.text((pad, y + 67), "ПАРА", font=eyebrow_font, fill="#625c51")
-        text_x = pad + 105
-        text_y = y + 18
-        for line in lines:
-            draw.text((text_x, text_y), line, font=body_font, fill="#121316")
-            text_y += 38
-        if lesson_time:
-            time_width = draw.textbbox((0, 0), lesson_time, font=time_font)[2]
-            time_x, time_y = text_x, y + card_height - 42
-            draw.rounded_rectangle(
-                (time_x, time_y - 2, time_x + time_width + 18, time_y + 27),
-                radius=5,
-                fill="#ff5a1f",
-            )
-            draw.text((time_x + 9, time_y + 2), lesson_time, font=time_font, fill="#121316")
-        room_width = draw.textbbox((0, 0), room, font=small_font)[2]
-        room_x = width - pad - room_width - 20
-        room_y = y + card_height - 42
-        draw.rectangle((room_x - 10, room_y - 4, width - pad, room_y + 28), fill="#3b5bdb")
-        draw.text((room_x, room_y), room, font=small_font, fill="#f4f0e8")
-        draw.line((pad, y + card_height, width - pad, y + card_height), fill="#121316", width=1)
-        y += card_height
-        minutes = break_minutes.get(str(number).strip())
-        if minutes:
-            label = f"ПЕРЕМЕНА · {minutes} МИН"
-            label_width = draw.textbbox((0, 0), label, font=time_font)[2]
-            label_y = y + (break_height - 16) // 2
-            draw.line((pad, y + break_height // 2, (width - label_width) // 2 - 14,
-                       y + break_height // 2), fill="#d2c8b8", width=1)
-            draw.line(((width + label_width) // 2 + 14, y + break_height // 2, width - pad,
-                       y + break_height // 2), fill="#d2c8b8", width=1)
-            draw.text(((width - label_width) // 2, label_y), label, font=time_font, fill="#625c51")
-            y += break_height
+    y = 664
+    for number, gap, entries, content_h, block_h in layout:
+        if gap:
+            for x in (51, 60, 69):
+                draw.line((x, y+70, x+10, y+45), "#be4013", 4)
+            draw.text((98, y+57), f"Перемена {gap} мин", muted, body(34), anchor="lm")
+            draw.line((440, y+57, 1029, y+57), "#aaa69e", 2)
+        y += 117 if gap else 45
+        if number in lesson_times:
+            start, end = lesson_times[number].split("–")
+            draw.text((51, y+26), start, ink, time_font, anchor="lm")
+            draw.text((51, y+83), end, muted, body(42), anchor="lm")
+        if number:
+            draw.text((51, y+140), f"{number} пара", "#b5370d", body(37), anchor="lm")
+        top = y + (block_h-content_h)//2
+        for lines, notes, rooms, badge_font, badge_w, entry_h in entries:
+            center = top + entry_h//2
+            half = 41 + 39*(len(rooms)-1)//2
+            draw.rectangle((1029-badge_w, center-half, 1029, center+half), fill="#3b5bdb")
+            for i, location in enumerate(rooms):
+                draw.text((1029-badge_w//2, center-half+41+i*39), location, "white", badge_font, anchor="mm")
+            text_y = top
+            for line in lines:
+                draw.text((242, text_y+27), line, ink, subject_font, anchor="lm", stroke_width=1)
+                text_y += 56
+            for note in notes:
+                draw.text((242, text_y+35), note, muted, detail_font, anchor="lm")
+                text_y += 46
+            top += entry_h + 34
+        y += block_h
     path = output / ("180im-preview.png" if post_id == "preview" else f"180im-{post_id}.png")
     image.save(path)
     return path
