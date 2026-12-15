@@ -8,11 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
+from PIL import Image
 
 from bot import (
     convert_doc_to_docx,
     document_format,
     extract_docx_schedule,
+    render_png,
     resolve_schedule_date,
     safe_lo_diagnostic,
     send_latest_schedule_test,
@@ -20,6 +22,20 @@ from bot import (
 
 
 class ScheduleParsingTests(unittest.TestCase):
+    def test_render_shows_pair_times_and_breaks_for_four_consecutive_lessons(self):
+        rows = [
+            ["3", "Проектирование многоэтажных зданий Вострикова Н. К.", "4"],
+            ["4", "Русский язык Лизунова А. В.", "37"],
+            ["5", "1.Физика ЛПЗ Жупиков А. В. 2.Информатика ПЗ Степанищева С. А.", "36 43а"],
+            ["6", "1.Информатика Жупикова Н. В. 2.Физика ЛПЗ Щербаков М. А.", "42 47"],
+        ]
+        image_path = render_png(rows, "render-test-times", "15.12.2026")
+        try:
+            with Image.open(image_path) as image:
+                self.assertEqual(image.size, (720, 1170))
+        finally:
+            image_path.unlink(missing_ok=True)
+
     def test_pair_numbers_are_preserved_when_schedule_starts_at_three(self):
         doc = Document()
         doc.add_paragraph("Расписание занятий на 11.12.2026г")

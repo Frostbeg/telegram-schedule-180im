@@ -324,9 +324,21 @@ def render_png(rows, post_id, date=""):
     pair_font = ImageFont.truetype(str(display_path), 31)
     body_font = ImageFont.truetype(str(body_path), 27)
     small_font = ImageFont.truetype(str(body_path), 19)
-    width, pad, gap = 720, 30, 0
+    time_font = ImageFont.truetype(str(body_path), 16)
+    width, pad, break_height = 720, 30, 34
     content_width = width - 2 * pad
     probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    lesson_times = {
+        "1": "08:30–09:30",
+        "2": "09:40–10:40",
+        "3": "11:10–12:10",
+        "4": "12:20–13:20",
+        "5": "13:30–14:30",
+        "6": "14:40–15:40",
+        "7": "15:50–16:50",
+        "8": "17:00–18:00",
+    }
+    break_minutes = {"1": 10, "2": 30, "3": 10, "4": 10, "5": 10, "6": 10, "7": 10, "8": 10}
 
     def wrap(text, font, max_width):
         words = text.split()
@@ -348,13 +360,15 @@ def render_png(rows, post_id, date=""):
         subject = row[1] if len(row) > 1 else "Пара"
         room = row[2] if len(row) > 2 and row[2].strip() not in ("", "-", "—") else "ауд. не указана"
         wrapped = wrap(subject, body_font, content_width - 148)
-        lesson_layout.append((number, room, wrapped))
+        lesson_layout.append((number, room, wrapped, lesson_times.get(str(number).strip(), "")))
 
     header_height = 240
     ticker_height = 52
     height = header_height + ticker_height
-    for _, _, lines in lesson_layout:
+    for number, _, lines, _ in lesson_layout:
         height += 112 + len(lines) * 38
+        if str(number).strip() in break_minutes:
+            height += break_height
     height += 28
     image = Image.new("RGB", (width, height), "#f4f0e8")
     draw = ImageDraw.Draw(image)
@@ -383,7 +397,7 @@ def render_png(rows, post_id, date=""):
         draw.line((star_x - dx, star_y - dy, star_x + dx, star_y + dy), fill="#121316", width=3)
 
     y = header_height + ticker_height
-    for number, room, lines in lesson_layout:
+    for number, room, lines, lesson_time in lesson_layout:
         card_height = 112 + len(lines) * 38
         draw.rectangle((0, y, width, y + card_height), fill="#faf8f3" if int(number) % 2 else "#e8e1d4")
         draw.line((0, y, width, y), fill="#121316", width=2)
@@ -395,13 +409,33 @@ def render_png(rows, post_id, date=""):
         for line in lines:
             draw.text((text_x, text_y), line, font=body_font, fill="#121316")
             text_y += 38
+        if lesson_time:
+            time_width = draw.textbbox((0, 0), lesson_time, font=time_font)[2]
+            time_x, time_y = text_x, y + card_height - 42
+            draw.rounded_rectangle(
+                (time_x, time_y - 2, time_x + time_width + 18, time_y + 27),
+                radius=5,
+                fill="#ff5a1f",
+            )
+            draw.text((time_x + 9, time_y + 2), lesson_time, font=time_font, fill="#121316")
         room_width = draw.textbbox((0, 0), room, font=small_font)[2]
         room_x = width - pad - room_width - 20
         room_y = y + card_height - 42
         draw.rectangle((room_x - 10, room_y - 4, width - pad, room_y + 28), fill="#3b5bdb")
         draw.text((room_x, room_y), room, font=small_font, fill="#f4f0e8")
         draw.line((pad, y + card_height, width - pad, y + card_height), fill="#121316", width=1)
-        y += card_height + gap
+        y += card_height
+        minutes = break_minutes.get(str(number).strip())
+        if minutes:
+            label = f"ПЕРЕМЕНА · {minutes} МИН"
+            label_width = draw.textbbox((0, 0), label, font=time_font)[2]
+            label_y = y + (break_height - 16) // 2
+            draw.line((pad, y + break_height // 2, (width - label_width) // 2 - 14,
+                       y + break_height // 2), fill="#d2c8b8", width=1)
+            draw.line(((width + label_width) // 2 + 14, y + break_height // 2, width - pad,
+                       y + break_height // 2), fill="#d2c8b8", width=1)
+            draw.text(((width - label_width) // 2, label_y), label, font=time_font, fill="#625c51")
+            y += break_height
     path = output / ("180im-preview.png" if post_id == "preview" else f"180im-{post_id}.png")
     image.save(path)
     return path
