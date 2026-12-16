@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="1000" height="1000">
+  <title>Бузулукский строительный колледж</title>
+  <circle cx="100" cy="105" r="92" fill="#fff" stroke="#9da3ad" stroke-width="1.6"/>
+  <path d="M53 77 100 25 146 77" fill="none" stroke="#858e9e" stroke-width="1.7"/>
+  <g stroke="#283047" stroke-width="1.6" stroke-linejoin="round">
+    <path d="M99 49 53 77 40 129 99 102Z" fill="white"/>
+    <path d="M99 49 145 78 159 129 99 102Z" fill="#78a7ec"/>
+    <path d="M40 129 99 102 159 129 99 148Z" fill="#f57bad"/>
+  </g>
+  <g fill="#090b10">
+    <path d="M77 75 98 62V66L77 79ZM76 83 79 81 75 108 72 110Z"/>
+    <path d="M119 71 123 74 125 84 148 95 149 99 126 88 129 107 125 105Z"/>
+    <path d="M65 118 81 111 89 127ZM99 102 159 129 103 122ZM104 134 131 138 122 141Z"/>
+    <circle cx="100" cy="8" r="3.6"/>
+  </g>
+  <path d="M100 10V14C100 16 106 16 106 22A6 6 0 0 1 94 22" fill="none" stroke="#090b10" stroke-width="4.8" stroke-linecap="round"/>
+</svg>
