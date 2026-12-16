@@ -196,8 +196,8 @@ def docx_rows(content):
     return rows
 
 
-def extract_docx_schedule(content, group="180Им"):
-    """Read this timetable's repeating group-column layout (number, subject, room)."""
+def extract_docx_schedules(content, group="180Им", fallback_dates=()):
+    """Match weekday cells to calendar dates, keeping the original pair numbers."""
     if document_format(content) != "docx":
         raise RuntimeError("invalid DOCX package")
     document = Document(io.BytesIO(content))
@@ -213,28 +213,48 @@ def extract_docx_schedule(content, group="180Им"):
             document_dates.extend(dates_in_text(text))
         except RuntimeError as exc:
             raise RuntimeError(f"document date: {exc}") from None
-    if len(set(document_dates)) > 1:
-        raise RuntimeError("conflicting schedule dates in document")
-    date = document_dates[0] if document_dates else ""
+    dates = list(dict.fromkeys(document_dates or fallback_dates)) or [""]
+    weekdays = "пн вт ср чт пт сб вс".split()
+    by_day = {weekdays[datetime.strptime(d, "%d.%m.%Y").weekday()]: d for d in dates if d}
+    if len(dates) > 1 and len(by_day) != len(dates):
+        raise RuntimeError("ambiguous schedule dates in document")
+    schedules = {d: [] for d in dates}
     target = re.sub(r"\s+", "", group).casefold()
     for table in document.tables:
+        day = ""
         if not table.rows:
             continue
         headers = [re.sub(r"\s+", "", cell.text).casefold() for cell in table.rows[0].cells]
-        try:
-            group_col = headers.index(target)
-        except ValueError:
+        if target not in headers:
             continue
-        lessons = []
-        for row in table.rows[2:]:
+        group_col = headers.index(target)
+        number_col = headers.index("#")
+        day_col = headers.index("день") if "день" in headers else None
+        for row in table.rows[1:]:
             cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
-            number = cells[0] if cells else ""
+            if number_col >= len(cells) or not cells[number_col].isdigit():
+                continue
+            number = cells[number_col]
+            if day_col is not None:
+                day = cells[day_col].casefold().rstrip(".") or day
             subject = cells[group_col] if group_col < len(cells) else ""
             room = cells[group_col + 1] if group_col + 1 < len(cells) else ""
-            if subject and subject not in (" ", "-") and subject.strip():
-                lessons.append([number, subject, room])
-        return date, lessons
-    return date, []
+            if subject and subject not in ("-", "—"):
+                if len(dates) > 1 or day:
+                    if day not in by_day:
+                        raise RuntimeError("conflicting schedule dates in document")
+                    date = by_day[day]
+                else:
+                    date = dates[0]
+                schedules[date].append([number, subject, room])
+    return list(schedules.items())
+
+
+def extract_docx_schedule(content, group="180Им"):
+    schedules = extract_docx_schedules(content, group)
+    if len(schedules) != 1:
+        raise RuntimeError("multiple schedule dates: use extract_docx_schedules")
+    return schedules[0]
 
 
 def extract_group(post):
@@ -249,7 +269,7 @@ def extract_group(post):
 
 
 def extract_post_schedule(post):
-    """Return date and group rows, downloading a DOCX attachment at most once."""
+    """Return one (date, rows) per day from a single download."""
     content = attachment_docx(post)
     title = next(
         (str(a.get("doc", {}).get("title", "")) for a in post.get("attachments", [])
@@ -257,14 +277,25 @@ def extract_post_schedule(post):
         "",
     )
     if content:
-        document_date, rows = extract_docx_schedule(content)
-        return resolve_schedule_date(title, document_date, post.get("text", ""), post["id"]), rows
+        text = post.get("text", "")
+        external = dates_in_text(title)
+        if re.search(r"расписан|180\s*Им", text, re.I):
+            external.extend(dates_in_text(text))
+        schedules = extract_docx_schedules(content, fallback_dates=external)
+        if len(schedules) > 1:
+            if not set(external).issubset(dict(schedules)):
+                raise RuntimeError(f"post {post['id']} date: conflicting schedule dates")
+            return schedules
+        document_date, rows = schedules[0]
+        return [(resolve_schedule_date(title, document_date, text, post["id"]), rows)]
     rows = extract_group(post)
-    return resolve_schedule_date(title, "", post.get("text", ""), post["id"]), rows
+    return [(resolve_schedule_date(title, "", post.get("text", ""), post["id"]), rows)]
 
 
 def dates_in_text(text):
     values = []
+    text = re.sub(r"(?<!\d)(\d{1,2})\s*[-–—]\s*(\d{1,2})([._]\d{1,2}[._]\d{4})(?!\d)",
+                  r"\1\3 \2\3", text).replace("_", ".")
     for match in re.finditer(r"(?<!\d)\d{1,2}\.\d{1,2}\.\d{4}(?!\d)", text):
         raw = match.group()
         try:
@@ -310,29 +341,71 @@ def is_schedule_candidate(post):
     return bool(re.search(r"расписан.{0,80}180\s*Им|180\s*Им.{0,80}расписан", text, re.I))
 
 
+SUBGROUP_TEACHERS = {
+    "информатика": ("Жупикова", "Степанищева"),
+    "иностранный язык": ("Коннова", "Джамалова"),
+    "инженерная графика": ("Сергунова", "Татаров"),
+}
+
+
 def lesson_entries(subject, room):
     """Pair numbered subgroups with rooms only when the mapping is unambiguous."""
+    subject = " ".join(subject.split())
+    name = r"[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\."
     split = re.fullmatch(r"1\.\s*(.+?)\s+2\.\s*(.+)", subject)
+    shared = re.fullmatch(rf"(.+?)\s+({name})\s+({name})", subject)
     rooms = room.split()
-    if split:
+    if split or shared:
         if len(rooms) != 2 or not all(re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", r) for r in rooms):
             return [(subject, "", room)]
-        parts = zip(split.groups(), rooms)
+        if split:
+            parts = zip(split.groups(), rooms)
+        else:
+            title, first, second = shared.groups()
+            pairs = [(first, rooms[0]), (second, rooms[1])]
+            order = SUBGROUP_TEACHERS.get(title.casefold())
+            if order and (second.split()[0], first.split()[0]) == order:
+                pairs.reverse()
+            parts = [(f"{title} {teacher}", location) for teacher, location in pairs]
     else:
         parts = [(subject, room)]
     entries = []
     for index, (text, location) in enumerate(parts, 1):
-        teacher = re.fullmatch(r"(.+?)\s+([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)", text)
+        teacher = re.fullmatch(rf"(.+?)\s+({name})", text)
         title, detail = teacher.groups() if teacher else (text, "")
-        if split:
+        if split or shared:
             detail = f"{index} подгр." + (f" · {detail}" if detail else "")
         entries.append((title, detail, location))
     return entries
 
 
 def render_png(rows, post_id, date=""):
+    return render_schedules([(date, rows)], post_id)
+
+
+def render_schedules(schedules, post_id):
+    if len(schedules) > 1:
+        schedules = sorted(schedules, key=lambda item: datetime.strptime(item[0], "%d.%m.%Y"))
+    cards = [render_day(rows, date) for date, rows in schedules]
+    image = cards[0]
+    if len(cards) > 1:
+        width = sum(card.width for card in cards) + 12 * (len(cards) - 1)
+        image = Image.new("RGB", (width, max(card.height for card in cards)), "#f4f0e8")
+        x = 0
+        for card in cards:
+            if x:
+                image.paste("#121316", (x, 0, x + 12, image.height))
+                x += 12
+            image.paste(card, (x, 0))
+            x += card.width
     output = Path(__file__).parent / "output"
     output.mkdir(exist_ok=True)
+    path = output / ("180im-preview.png" if post_id == "preview" else f"180im-{post_id}.png")
+    image.save(path)
+    return path
+
+
+def render_day(rows, date):
     font_dir = Path(__file__).parent / "fonts"
     display_path = font_dir / "Unbounded-SemiBold.ttf"
     body_path = font_dir / "GolosText-Regular.ttf"
@@ -466,9 +539,7 @@ def render_png(rows, post_id, date=""):
                 text_y += 46
             top += entry_h + 34
         y += block_h
-    path = output / ("180im-preview.png" if post_id == "preview" else f"180im-{post_id}.png")
-    image.save(path)
-    return path
+    return image
 
 
 def send_telegram(path, post):
@@ -510,11 +581,11 @@ def process_post(post, persist=True):
         if persist:
             save_last(post["id"])
         return
-    date, rows = extract_post_schedule(post)
-    if rows:
-        if not date:
+    schedules = [(date, rows) for date, rows in extract_post_schedule(post) if rows]
+    if schedules:
+        if any(not date for date, _ in schedules):
             raise RuntimeError(f"post {post['id']} date: schedule date not found")
-        image = render_png(rows, post["id"], date)
+        image = render_schedules(schedules, post["id"])
         send_telegram(image, post)
         LOG.info("Sent schedule from VK post %s", post["id"])
     else:
@@ -577,24 +648,25 @@ def send_latest_schedule_test(max_posts=40, max_downloads=2, time_limit=150):
             for a in post.get("attachments", [])
         ))
         try:
-            date, rows = extract_post_schedule(post)
+            schedules = [(date, rows) for date, rows in extract_post_schedule(post) if rows]
         except Exception as exc:
             stage = "date" if "date:" in str(exc) or "schedule date" in str(exc) else "download-or-parse"
             LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=%s",
                       len(posts), len(all_candidates), downloads, post["id"], stage)
             raise RuntimeError(f"post {post['id']} {stage}: {safe_error(exc)}") from None
-        if not rows or not date:
+        if not schedules or any(not date for date, _ in schedules):
             LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=parse",
                       len(posts), len(all_candidates), downloads, post["id"])
             raise RuntimeError(f"post {post['id']} parse: group, date, or lessons not found")
-        candidate_date = datetime.strptime(date, "%d.%m.%Y")
+        candidate_date = max(datetime.strptime(date, "%d.%m.%Y") for date, _ in schedules)
         if latest is None or (candidate_date, post.get("date", 0), post["id"]) > (
             latest["parsed_date"], latest["post"].get("date", 0), latest["post"]["id"]
         ):
-            latest = {"date": date, "parsed_date": candidate_date, "rows": rows, "post": post}
+            latest = {"date": candidate_date.strftime("%d.%m.%Y"), "parsed_date": candidate_date,
+                      "schedules": schedules, "post": post}
     if latest is None:
         raise RuntimeError(f"no valid schedule among {len(candidates)} candidates")
-    image = render_png(latest["rows"], latest["post"]["id"], latest["date"])
+    image = render_schedules(latest["schedules"], latest["post"]["id"])
     send_telegram(image, latest["post"])
     elapsed = time.monotonic() - started
     LOG.info("Latest schedule sent: posts=%s candidates=%s downloads=%s post=%s date=%s elapsed=%.1fs",

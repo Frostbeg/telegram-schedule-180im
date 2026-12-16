@@ -1,4 +1,5 @@
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -8,14 +9,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from bot import (
     convert_doc_to_docx,
     document_format,
     extract_docx_schedule,
+    extract_docx_schedules,
     lesson_entries,
+    process_post,
     render_png,
+    render_schedules,
     resolve_schedule_date,
     safe_lo_diagnostic,
     send_latest_schedule_test,
@@ -23,6 +27,100 @@ from bot import (
 
 
 class ScheduleParsingTests(unittest.TestCase):
+    def assert_december_schedule(self, schedules):
+        self.assertEqual([date for date, _ in schedules], ["17.12.2026", "18.12.2026"])
+        graphics = [
+            ("Инженерная графика", "1 подгр. · Сергунова Н. Н.", "14"),
+            ("Инженерная графика", "2 подгр. · Татаров В. С.", "11"),
+        ]
+        russian = [("Русский язык", "Лизунова А. В.", "37")]
+        self.assertEqual([
+            [(n, lesson_entries(subject, room)) for n, subject, room in rows]
+            for _, rows in schedules
+        ], [
+            [("3", graphics), ("4", russian), ("5", [
+                ("Иностранный язык", "1 подгр. · Коннова Л. И.", "22а"),
+                ("Иностранный язык", "2 подгр. · Джамалова С. Г.", "41"),
+            ])],
+            [("1", russian), ("2", [("Математика", "Щербакова М. А.", "47")]),
+             ("3", [
+                 ("Информатика", "1 подгр. · Жупикова Н. В.", "42"),
+                 ("Информатика", "2 подгр. · Степанищева С. А.", "43а"),
+             ]), ("4", graphics)],
+        ])
+
+    @unittest.skipUnless(os.getenv("SCHEDULE_1718_DOC"), "Set SCHEDULE_1718_DOC to the original DOC")
+    def test_original_december_doc(self):
+        source = Path(os.environ["SCHEDULE_1718_DOC"]).read_bytes()
+        self.assertEqual(document_format(source), "doc")
+        # A read-only Word export can be supplied on machines without LibreOffice.
+        export = os.getenv("SCHEDULE_1718_WORD_EXPORT")
+        content = Path(export).read_bytes() if export else convert_doc_to_docx(source)
+        self.assert_december_schedule(extract_docx_schedules(content))
+
+    def test_two_days_merged_weekdays_and_subgroups(self):
+        doc = Document()
+        doc.add_paragraph("Расписание занятий на 17-18.12.2026г")
+        graphics = ("Инженерная графика\nТатаров В. С.\nСергунова Н. Н.", "11\n14")
+        russian = ("Русский язык\nЛизунова А. В.", "37")
+        rows = [
+            ("День", "#", "180Им", "180Им"),
+            ("", "", "Дисциплина", "Ауд."),
+            ("Чт", "2", "", ""),
+            ("", "3", *graphics),
+            ("", "4", *russian),
+            ("", "5", "Иностранный язык\nКоннова Л. И.\nДжамалова С. Г.", "22а\n41"),
+            ("Пт", "1", *russian),
+            ("", "2", "Математика\nЩербакова М. А.", "47"),
+            ("", "3", "Информатика\nЖупикова Н. В.\nСтепанищева С. А.", "42\n43а"),
+            ("", "4", *graphics),
+        ]
+        table = doc.add_table(rows=0, cols=4)
+        for values in rows:
+            for cell, value in zip(table.add_row().cells, values):
+                cell.text = value
+        table.cell(2, 0).merge(table.cell(5, 0))
+        table.cell(6, 0).merge(table.cell(9, 0))
+        data = io.BytesIO()
+        doc.save(data)
+        post = {"id": 1, "text": "Расписание 17–18.12.2026",
+                "attachments": [{"doc": {"title": "Raspisanie_na_17-18_12_2026g.doc"}}]}
+        with (
+            patch("bot.attachment_docx", return_value=data.getvalue()) as download,
+            patch("bot.render_schedules") as render,
+            patch("bot.send_telegram") as send,
+            patch("bot.save_last") as save,
+        ):
+            process_post(post, persist=False)
+        download.assert_called_once_with(post)
+        render.assert_called_once()
+        schedules = render.call_args.args[0]
+        self.assert_december_schedule(schedules)
+        send.assert_called_once_with(render.return_value, post)
+        save.assert_not_called()
+        path = render_schedules(schedules[::-1], "two-days-test")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with Image.open(path) as image:
+            self.assertEqual(image.width, 2172)
+            for x, (date, rows) in zip((0, 1092), schedules):
+                single = render_png(rows, "one-day-test", date)
+                self.addCleanup(single.unlink, missing_ok=True)
+                with Image.open(single) as card:
+                    panel = image.crop((x, 0, x + card.width, card.height))
+                    self.assertIsNone(ImageChops.difference(panel, card).getbbox())
+
+    def test_teacher_order_is_independent_of_doc_order(self):
+        for title, first, second, rooms in [
+            ("Информатика", "Жупикова Н. В.", "Степанищева С. А.", "42 43а"),
+            ("Иностранный язык", "Коннова Л. И.", "Джамалова С. Г.", "22а 41"),
+            ("Инженерная графика", "Сергунова Н. Н.", "Татаров В. С.", "14 11"),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(
+                    lesson_entries(f"{title} {second} {first}", " ".join(rooms.split()[::-1])),
+                    lesson_entries(f"{title} {first} {second}", rooms),
+                )
+
     def test_subgroups_keep_their_rooms_and_ambiguous_text(self):
         subject = "1.Физика ЛПЗ Жупиков А. В. 2.Информатика ПЗ Степанищева С. А."
         self.assertEqual(lesson_entries(subject, "36 43а"), [
@@ -92,21 +190,21 @@ class ScheduleParsingTests(unittest.TestCase):
         older = ("11.12.2026", [["1", "Математика", "32"]])
         def parsed(post):
             if post["id"] == 500:
-                return older
+                return [older]
             if post["id"] == 400:
-                return newer
+                return [older, newer]
 
         with (
             patch("bot.vk_wall", return_value=first_page) as wall,
             patch("bot.extract_post_schedule", side_effect=parsed),
-            patch("bot.render_png", return_value=Path("preview.png")) as render,
+            patch("bot.render_schedules", return_value=Path("preview.png")) as render,
             patch("bot.send_telegram") as send,
             patch("bot.load_last", side_effect=AssertionError("state must not be read")),
             patch("bot.save_last", side_effect=AssertionError("state must not be written")),
         ):
             send_latest_schedule_test()
 
-        render.assert_called_once_with(newer[1], 400, "16.12.2026")
+        render.assert_called_once_with([older, newer], 400)
         send.assert_called_once_with(Path("preview.png"), first_page[1])
         wall.assert_called_once_with(count=40)
 
