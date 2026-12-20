@@ -92,8 +92,35 @@ jobs:
       - name: Run parser tests
         run: python -m unittest discover -s tests -v
 
+      - name: Verify VK parsing without sending on non-default branches
+        if: github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+        run: |
+          python - <<'PYCODE'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+
+          from PIL import Image
+          import bot
+
+          def verify_image(path, post):
+              with Image.open(path) as image:
+                  image.verify()
+              print(f"Verified PNG for VK post {post['id']}; no Telegram request")
+
+          with TemporaryDirectory() as tmp:
+              checkpoint = Path(tmp) / "state.json"
+              checkpoint.write_bytes(bot.STATE.read_bytes())
+              with patch.object(bot, "STATE", checkpoint), patch.object(bot, "send_telegram", side_effect=verify_image) as verify:
+                  bot.check_once()
+                  if not verify.call_count:
+                      raise RuntimeError("No new timetable was available to verify")
+          PYCODE
+
       - name: Send latest schedule to test chat
-        if: github.event_name == 'workflow_dispatch' && inputs.send_latest_test
+        if: github.ref_name == github.event.repository.default_branch && github.event_name == 'workflow_dispatch' && inputs.send_latest_test
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
@@ -101,7 +128,7 @@ jobs:
         run: python bot.py --send-latest-test
 
       - name: Check VK wall once
-        if: github.event_name != 'workflow_dispatch' || !inputs.send_latest_test
+        if: github.ref_name == github.event.repository.default_branch && (github.event_name != 'workflow_dispatch' || !inputs.send_latest_test)
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}

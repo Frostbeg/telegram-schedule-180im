@@ -14,6 +14,8 @@ from PIL import Image, ImageChops, ImageDraw
 from bot import (
     convert_doc_to_docx,
     document_format,
+    dates_in_text,
+    extract_post_schedule,
     extract_docx_schedule,
     extract_docx_schedules,
     lesson_entries,
@@ -109,6 +111,171 @@ class ScheduleParsingTests(unittest.TestCase):
                     panel = image.crop((x, 0, x + card.width, card.height))
                     self.assertIsNone(ImageChops.difference(panel, card).getbbox())
 
+    def make_schedule(self, heading, rows, footer=""):
+        doc = Document()
+        doc.add_paragraph(heading)
+        if footer:
+            doc.sections[0].footer.paragraphs[0].text = footer
+        table = doc.add_table(rows=0, cols=4)
+        for values in [("День", "#", "180Им", "180Им"), *rows]:
+            for cell, value in zip(table.add_row().cells, values):
+                cell.text = value
+        data = io.BytesIO()
+        doc.save(data)
+        return data.getvalue()
+
+    def december_2124_fixture(self):
+        russian = ("Русский язык Лизунова А. В.", "37")
+        design = ("Проектирование многоэтажных зданий Вострикова Н. К.", "4")
+        informatics = ("Информатика Жупикова Н. В. Степанищева С. А.", "42 43а")
+        first = ("1.Иностранный язык Коннова Л. И.", "22а")
+        second = ("2.Иностранный язык Джамалова С.Г.", "41")
+        return self.make_schedule("Расписание занятий 21-24.12.2026г", [
+            ("Пн", "1", *russian), ("", "2", *design),
+            ("", "3", *informatics), ("", "4", *design),
+            ("", "5", "", ""),
+            ("Вт", "1", *russian), ("", "2", *russian),
+            ("", "3", *first), ("", "4", *first),
+            ("Ср", "1", "", ""), ("", "2", *second), ("", "3", *second),
+            ("", "4", *russian), ("", "5", *russian),
+            ("Чт", "1", "", ""), ("", "2", "", ""),
+        ])
+
+    def assert_december_2124(self, schedules):
+        self.assertEqual([date for date, _ in schedules],
+                         ["21.12.2026", "22.12.2026", "23.12.2026", "24.12.2026"])
+        self.assertEqual([[n for n, _, _ in rows] for _, rows in schedules],
+                         [["1", "2", "3", "4"], ["1", "2", "3", "4"],
+                          ["2", "3", "4", "5"], []])
+        russian = [("Русский язык", "Лизунова А. В.", "37")]
+        design = [("Проектирование многоэтажных зданий", "Вострикова Н. К.", "4")]
+        informatics = [("Информатика", "1 подгр. · Жупикова Н. В.", "42"),
+                       ("Информатика", "2 подгр. · Степанищева С. А.", "43а")]
+        first = [("Иностранный язык", "1 подгр. · Коннова Л. И.", "22а")]
+        second = [("Иностранный язык", "2 подгр. · Джамалова С. Г.", "41")]
+        self.assertEqual([[lesson_entries(subject, room) for _, subject, room in rows]
+                          for _, rows in schedules],
+                         [[russian, design, informatics, design],
+                          [russian, russian, first, first],
+                          [second, second, russian, russian], []])
+
+    def test_four_day_doc_and_empty_day_in_normal_dispatch(self):
+        content = self.december_2124_fixture()
+        self.assert_december_2124(extract_docx_schedules(content))
+        post = {"id": 2124, "text": "21-24.12.2026г", "attachments": [
+            {"doc": {"title": "Raspisanie_na_21-24_12_2026g.docx"}}]}
+        with (patch("bot.attachment_docx", return_value=content),
+              patch("bot.render_schedules") as render,
+              patch("bot.send_telegram") as send,
+              patch("bot.save_last") as save):
+            process_post(post, persist=False)
+        self.assert_december_2124(render.call_args.args[0])
+        send.assert_called_once_with(render.return_value, post)
+        save.assert_not_called()
+
+    @unittest.skipUnless(os.getenv("SCHEDULE_2124_DOCX"), "Set SCHEDULE_2124_DOCX to the original DOCX")
+    def test_original_four_day_docx(self):
+        content = Path(os.environ["SCHEDULE_2124_DOCX"]).read_bytes()
+        post = {"id": 2124, "text": "21-24.12.2026г", "attachments": [
+            {"doc": {"title": "Raspisanie_na_21-24_12_2026g.docx"}}]}
+        with patch("bot.attachment_docx", return_value=content):
+            self.assert_december_2124(extract_post_schedule(post))
+
+    def test_inclusive_ranges_and_cross_month_year(self):
+        for text, expected in [
+            ("21-24.12.2026", ["21.12.2026", "22.12.2026", "23.12.2026", "24.12.2026"]),
+            ("21–24_12_2026г", ["21.12.2026", "22.12.2026", "23.12.2026", "24.12.2026"]),
+            ("30.11-02.12.2026", ["30.11.2026", "01.12.2026", "02.12.2026"]),
+            ("31.12.2026—02.01.2027", ["31.12.2026", "01.01.2027", "02.01.2027"]),
+            ("31.12-02.01.2027", ["31.12.2026", "01.01.2027", "02.01.2027"]),
+            ("28.02-01.03.2028", ["28.02.2028", "29.02.2028", "01.03.2028"]),
+            ("21.12.2026", ["21.12.2026"]),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(dates_in_text(text), expected)
+        for text in ("24-21.12.2026", "30-31.02.2026", "21-24.12.2052"):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                dates_in_text(text)
+
+    def test_multiple_weeks_with_repeated_weekdays(self):
+        weekdays = ["Понедельник", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс", "Пн", "Вт"]
+        content = self.make_schedule("Расписание 21-29.12.2026", [
+            (day, "1", f"Физика {i}", "47") for i, day in enumerate(weekdays)
+        ])
+        schedules = extract_docx_schedules(content)
+        self.assertEqual([date for date, _ in schedules], dates_in_text("21-29.12.2026"))
+        self.assertEqual([rows[0][1] for _, rows in schedules],
+                         [f"Физика {i}" for i in range(9)])
+
+    def test_multiple_weeks_with_explicit_date_cells(self):
+        content = self.make_schedule("Расписание 21-29.12.2026", [
+            ("28.12.2026", "1", "Физика", "47"),
+            ("29.12.2026", "3", "Математика", "47"),
+        ])
+        schedules = dict(extract_docx_schedules(content))
+        self.assertEqual(schedules["21.12.2026"], [])
+        self.assertEqual(schedules["28.12.2026"], [["1", "Физика", "47"]])
+        self.assertEqual(schedules["29.12.2026"], [["3", "Математика", "47"]])
+
+    def test_ambiguous_weekday_and_conflicting_weekday_are_not_guessed(self):
+        for heading, day, error in [
+            ("Расписание 21-29.12.2026", "Пн", "ambiguous"),
+            ("Расписание 21-24.12.2026", "Пт", "conflicting"),
+        ]:
+            with self.subTest(heading=heading), self.assertRaisesRegex(RuntimeError, error):
+                extract_docx_schedules(self.make_schedule(heading, [(day, "1", "Физика", "47")]))
+
+    def test_heading_precedes_incidental_footer_date(self):
+        content = self.make_schedule("Расписание 21-24.12.2026", [
+            ("Пн", "1", "Физика", "47"), ("Чт", "3", "Математика", "47")
+        ], footer="Утверждено 18.12.2026")
+        self.assertEqual([date for date, _ in extract_docx_schedules(content)],
+                         dates_in_text("21-24.12.2026"))
+
+    def test_conflicting_range_in_filename_or_post_is_rejected(self):
+        content = self.december_2124_fixture()
+        for title, text in [("Расписание 21-23.12.2026.docx", ""),
+                            ("Расписание 21-24.12.2026.docx", "21-25.12.2026г")]:
+            post = {"id": 1, "text": text, "attachments": [{"doc": {"title": title}}]}
+            with self.subTest(title=title, text=text), patch("bot.attachment_docx", return_value=content):
+                with self.assertRaisesRegex(RuntimeError, "conflicting schedule dates"):
+                    extract_post_schedule(post)
+
+    def test_four_day_grid_preserves_original_card_pixels_and_empty_label(self):
+        schedules = extract_docx_schedules(self.december_2124_fixture())
+        path = render_schedules(schedules[::-1], "four-day-grid-test")
+        self.addCleanup(path.unlink, missing_ok=True)
+        from bot import render_day
+        cards = [render_day(rows, date) for date, rows in schedules]
+        with Image.open(path) as image:
+            self.assertEqual(image.size, (2172, max(c.height for c in cards[:2]) +
+                                          12 + max(c.height for c in cards[2:])))
+            for card, (x, y) in zip(cards, [(0, 0), (1092, 0),
+                                          (0, max(c.height for c in cards[:2]) + 12),
+                                          (1092, max(c.height for c in cards[:2]) + 12)]):
+                self.assertIsNone(ImageChops.difference(
+                    image.crop((x, y, x + card.width, y + card.height)), card).getbbox())
+        with patch.object(ImageDraw.ImageDraw, "text") as draw:
+            # Date, pair times and subgroup labels are verified by the pre-existing rendering test.
+            # Mock only text drawing, not geometry or parser.
+            render_day([], "24.12.2026")
+        self.assertIn("В документе пары не указаны", [call.args[1] for call in draw.call_args_list])
+
+    def test_six_day_and_large_grid_photo_dimensions(self):
+        schedules = [(date, []) for date in dates_in_text("21-26.12.2026")]
+        path = render_schedules(schedules, "six-day-grid-test")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with Image.open(path) as image:
+            self.assertEqual(image.size, (2172, 3 * 878 + 24))
+        # Test layout beyond the normal two-column photo limit without big font/asset work.
+        tile = Image.new("RGB", (1080, 3000), "white")
+        with patch("bot.render_day", return_value=tile):
+            path = render_schedules([(date, []) for date in dates_in_text("21-31.12.2026")],
+                                    "long-grid-test")
+        self.addCleanup(path.unlink, missing_ok=True)
+        with Image.open(path) as image:
+            self.assertLessEqual(image.width + image.height, 10000)
+
     def test_teacher_order_is_independent_of_doc_order(self):
         for title, first, second, rooms in [
             ("Информатика", "Жупикова Н. В.", "Степанищева С. А.", "42 43а"),
@@ -120,6 +287,12 @@ class ScheduleParsingTests(unittest.TestCase):
                     lesson_entries(f"{title} {second} {first}", " ".join(rooms.split()[::-1])),
                     lesson_entries(f"{title} {first} {second}", rooms),
                 )
+
+    def test_unknown_subgroup_teachers_are_not_assigned_numbers(self):
+        self.assertEqual(lesson_entries("Физика Иванов И. И. Петров П. П.", "12 13"), [
+            ("Физика", "Подгр. не указана · Иванов И. И.", "12"),
+            ("Физика", "Подгр. не указана · Петров П. П.", "13"),
+        ])
 
     def test_subgroups_keep_their_rooms_and_ambiguous_text(self):
         subject = "1.Физика ЛПЗ Жупиков А. В. 2.Информатика ПЗ Степанищева С. А."

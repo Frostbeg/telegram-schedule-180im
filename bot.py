@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import shutil
 import subprocess
 import tempfile
@@ -196,8 +196,49 @@ def docx_rows(content):
     return rows
 
 
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+WEEKDAY_NAMES = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def schedule_day_candidates(label, dates):
+    """Match an explicit date or a Russian weekday; never invent a date."""
+    label = label.casefold().strip().rstrip(".")
+    explicit = dates_in_text(label)
+    if explicit:
+        return [date for date in dates if date in explicit]
+    if label in WEEKDAY_NAMES:
+        label = WEEKDAYS[WEEKDAY_NAMES.index(label)]
+    if not label and len(dates) == 1:
+        return dates
+    return [date for date in dates if date and
+            WEEKDAYS[datetime.strptime(date, "%d.%m.%Y").weekday()] == label]
+
+
+def match_day_blocks(blocks, dates):
+    """Find the unique chronological assignment, even across several weeks."""
+    candidates = [schedule_day_candidates(label, dates) for label, _ in blocks]
+
+    def assign(reverse=False):
+        result = []
+        previous = len(dates) if reverse else -1
+        for options in (reversed(candidates) if reverse else candidates):
+            indexes = [dates.index(date) for date in options]
+            valid = [index for index in indexes if
+                     (index < previous if reverse else index > previous)]
+            if not valid:
+                raise RuntimeError("conflicting schedule dates in document")
+            previous = max(valid) if reverse else min(valid)
+            result.append(previous)
+        return result[::-1] if reverse else result
+
+    first, last = assign(), assign(reverse=True)
+    if first != last:
+        raise RuntimeError("ambiguous schedule dates in document")
+    return [dates[index] for index in first]
+
+
 def extract_docx_schedules(content, group="180Им", fallback_dates=()):
-    """Match weekday cells to calendar dates, keeping the original pair numbers."""
+    """Read any number of days without confusing weekdays and pair numbers."""
     if document_format(content) != "docx":
         raise RuntimeError("invalid DOCX package")
     document = Document(io.BytesIO(content))
@@ -207,21 +248,22 @@ def extract_docx_schedules(content, group="180Им", fallback_dates=()):
         for section in document.sections
         for paragraph in section.header.paragraphs + section.footer.paragraphs
     )
+    # Prefer the schedule heading over incidental dates (e.g. approval dates).
+    headings = [text for text in date_sources if re.search(r"расписан", text, re.I)]
     document_dates = []
-    for text in date_sources:
-        try:
-            document_dates.extend(dates_in_text(text))
-        except RuntimeError as exc:
-            raise RuntimeError(f"document date: {exc}") from None
-    dates = list(dict.fromkeys(document_dates or fallback_dates)) or [""]
-    weekdays = "пн вт ср чт пт сб вс".split()
-    by_day = {weekdays[datetime.strptime(d, "%d.%m.%Y").weekday()]: d for d in dates if d}
-    if len(dates) > 1 and len(by_day) != len(dates):
-        raise RuntimeError("ambiguous schedule dates in document")
-    schedules = {d: [] for d in dates}
+    for sources in (headings, date_sources):
+        if document_dates:
+            break
+        for text in sources:
+            try:
+                document_dates.extend(dates_in_text(text))
+            except RuntimeError as exc:
+                raise RuntimeError(f"document date: {exc}") from None
+    dates = sorted(set(document_dates or fallback_dates),
+                   key=lambda date: datetime.strptime(date, "%d.%m.%Y")) or [""]
+    schedules = {date: [] for date in dates}
     target = re.sub(r"\s+", "", group).casefold()
     for table in document.tables:
-        day = ""
         if not table.rows:
             continue
         headers = [re.sub(r"\s+", "", cell.text).casefold() for cell in table.rows[0].cells]
@@ -230,23 +272,26 @@ def extract_docx_schedules(content, group="180Им", fallback_dates=()):
         group_col = headers.index(target)
         number_col = headers.index("#")
         day_col = headers.index("день") if "день" in headers else None
+        blocks = []
+        previous_number = None
         for row in table.rows[1:]:
             cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
             if number_col >= len(cells) or not cells[number_col].isdigit():
                 continue
             number = cells[number_col]
-            if day_col is not None:
-                day = cells[day_col].casefold().rstrip(".") or day
+            raw_day = cells[day_col].casefold().rstrip(".") if day_col is not None else ""
+            day = raw_day or (blocks[-1][0] if blocks else "")
+            if (not blocks or day != blocks[-1][0] or
+                    (previous_number is not None and int(number) < previous_number)):
+                blocks.append((day, []))
+            previous_number = int(number)
             subject = cells[group_col] if group_col < len(cells) else ""
             room = cells[group_col + 1] if group_col + 1 < len(cells) else ""
-            if subject and subject not in ("-", "—"):
-                if len(dates) > 1 or day:
-                    if day not in by_day:
-                        raise RuntimeError("conflicting schedule dates in document")
-                    date = by_day[day]
-                else:
-                    date = dates[0]
-                schedules[date].append([number, subject, room])
+            if subject and subject not in ("-", "—", "–"):
+                blocks[-1][1].append([number, subject, room])
+        # Include blocks without lessons: they are needed to disambiguate weeks.
+        for date, (_, rows) in zip(match_day_blocks(blocks, dates), blocks):
+            schedules[date].extend(rows)
     return list(schedules.items())
 
 
@@ -278,34 +323,60 @@ def extract_post_schedule(post):
     )
     if content:
         text = post.get("text", "")
-        external = dates_in_text(title)
-        if re.search(r"расписан|180\s*Им", text, re.I):
-            external.extend(dates_in_text(text))
+        filename_dates = dates_in_text(title)
+        post_dates = []
+        if (re.search(r"расписан|180\s*Им", text, re.I) or
+                re.fullmatch(r"[\d.\-–—_\s]+(?:г\.?)?", text.strip(), re.I)):
+            post_dates = dates_in_text(text)
+        if filename_dates and post_dates and set(filename_dates) != set(post_dates):
+            raise RuntimeError(f"post {post['id']} date: conflicting schedule dates")
+        external = filename_dates or post_dates
         schedules = extract_docx_schedules(content, fallback_dates=external)
         if len(schedules) > 1:
-            if not set(external).issubset(dict(schedules)):
+            if external and set(external) != set(dict(schedules)):
                 raise RuntimeError(f"post {post['id']} date: conflicting schedule dates")
             return schedules
         document_date, rows = schedules[0]
+        if external and document_date and set(external) != {document_date}:
+            raise RuntimeError(f"post {post['id']} date: conflicting schedule dates")
         return [(resolve_schedule_date(title, document_date, text, post["id"]), rows)]
     rows = extract_group(post)
     return [(resolve_schedule_date(title, "", post.get("text", ""), post["id"]), rows)]
 
 
 def dates_in_text(text):
-    values = []
-    text = re.sub(r"(?<!\d)(\d{1,2})\s*[-–—]\s*(\d{1,2})([._]\d{1,2}[._]\d{4})(?!\d)",
-                  r"\1\3 \2\3", text).replace("_", ".")
-    for match in re.finditer(r"(?<!\d)\d{1,2}\.\d{1,2}\.\d{4}(?!\d)", text):
-        raw = match.group()
-        try:
-            parsed = datetime.strptime(raw, "%d.%m.%Y")
-        except ValueError:
-            raise RuntimeError("invalid schedule date")
-        if not 2020 <= parsed.year <= 2035:
+    """Expand inclusive ranges as well as standalone dates, with year checks."""
+    text = text.replace("_", ".")
+    pattern = re.compile(
+        r"(?<!\d)(?:(?P<sd>\d{1,2})(?:\.(?P<sm>\d{1,2})(?:\.(?P<sy>\d{4}))?)?"
+        r"\s*[-–—]\s*)?(?P<ed>\d{1,2})\.(?P<em>\d{1,2})\.(?P<ey>\d{4})(?!\d)"
+    )
+
+    def parse(day, month, year):
+        year = int(year)
+        if not 2020 <= year <= 2035:
             raise RuntimeError("implausible schedule year")
-        values.append(parsed.strftime("%d.%m.%Y"))
-    return values
+        try:
+            return datetime(year, int(month), int(day))
+        except ValueError:
+            raise RuntimeError("invalid schedule date") from None
+
+    values = []
+    for match in pattern.finditer(text):
+        end = parse(match["ed"], match["em"], match["ey"])
+        if match["sd"] is None:
+            start = end
+        else:
+            month = int(match["sm"] or match["em"])
+            year = int(match["sy"] or match["ey"])
+            if match["sm"] and not match["sy"] and month > end.month:
+                year -= 1
+            start = parse(match["sd"], month, year)
+            if start > end:
+                raise RuntimeError("reversed schedule date range")
+        values.extend((start + timedelta(days=offset)).strftime("%d.%m.%Y")
+                      for offset in range((end - start).days + 1))
+    return list(dict.fromkeys(values))
 
 
 def resolve_schedule_date(filename, document_date, post_text, post_id):
@@ -337,7 +408,7 @@ def is_schedule_candidate(post):
     text = post.get("text", "")
     docs = [a.get("doc", {}) for a in post.get("attachments", []) if a.get("doc")]
     if docs:
-        return bool(re.search(r"расписан|180\s*Им", text + " " + " ".join(str(d.get("title", "")) for d in docs), re.I))
+        return bool(re.search(r"расписан|raspisanie|180\s*Им", text + " " + " ".join(str(d.get("title", "")) for d in docs), re.I))
     return bool(re.search(r"расписан.{0,80}180\s*Им|180\s*Им.{0,80}расписан", text, re.I))
 
 
@@ -353,8 +424,10 @@ def lesson_entries(subject, room):
     subject = " ".join(subject.split())
     name = r"[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\."
     split = re.fullmatch(r"1\.\s*(.+?)\s+2\.\s*(.+)", subject)
+    single = re.fullmatch(r"([12])\.\s*(.+)", subject) if not split else None
     shared = re.fullmatch(rf"(.+?)\s+({name})\s+({name})", subject)
     rooms = room.split()
+    known_order = False
     if split or shared:
         if len(rooms) != 2 or not all(re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", r) for r in rooms):
             return [(subject, "", room)]
@@ -364,17 +437,24 @@ def lesson_entries(subject, room):
             title, first, second = shared.groups()
             pairs = [(first, rooms[0]), (second, rooms[1])]
             order = SUBGROUP_TEACHERS.get(title.casefold())
-            if order and (second.split()[0], first.split()[0]) == order:
+            teacher_order = (first.split()[0], second.split()[0])
+            known_order = bool(order and teacher_order in (order, order[::-1]))
+            if known_order and teacher_order != order:
                 pairs.reverse()
             parts = [(f"{title} {teacher}", location) for teacher, location in pairs]
     else:
-        parts = [(subject, room)]
+        parts = [(single.group(2) if single else subject, room)]
     entries = []
     for index, (text, location) in enumerate(parts, 1):
         teacher = re.fullmatch(rf"(.+?)\s+({name})", text)
         title, detail = teacher.groups() if teacher else (text, "")
-        if split or shared:
-            detail = f"{index} подгр." + (f" · {detail}" if detail else "")
+        if detail:
+            detail = re.sub(r"([А-ЯЁ]\.)\s*([А-ЯЁ]\.)", r"\1 \2", detail)
+        if split or single or known_order:
+            subgroup = single.group(1) if single else index
+            detail = f"{subgroup} подгр." + (f" · {detail}" if detail else "")
+        elif shared:
+            detail = "Подгр. не указана" + (f" · {detail}" if detail else "")
         entries.append((title, detail, location))
     return entries
 
@@ -389,15 +469,38 @@ def render_schedules(schedules, post_id):
     cards = [render_day(rows, date) for date, rows in schedules]
     image = cards[0]
     if len(cards) > 1:
-        width = sum(card.width for card in cards) + 12 * (len(cards) - 1)
-        image = Image.new("RGB", (width, max(card.height for card in cards)), "#f4f0e8")
-        x = 0
-        for card in cards:
-            if x:
-                image.paste("#121316", (x, 0, x + 12, image.height))
-                x += 12
-            image.paste(card, (x, 0))
-            x += card.width
+        gap = 12
+        # Two columns retain the old layout for two days and keep mobile previews readable.
+        columns = 2
+        # For long ranges, balance rows/columns before scaling to the photo size limit.
+        def grid(cols):
+            return [cards[i:i + cols] for i in range(0, len(cards), cols)]
+
+        def dimensions(cols):
+            return (cols * cards[0].width + (cols - 1) * gap,
+                    sum(max(card.height for card in row) for row in grid(cols)) +
+                    (len(grid(cols)) - 1) * gap)
+
+        if sum(dimensions(columns)) > 10000:
+            columns = min(range(2, len(cards) + 1), key=lambda cols: sum(dimensions(cols)))
+        width, height = dimensions(columns)
+        scale = min(1.0, 10000 / (width + height))
+        image = Image.new("RGB", (max(1, int(width * scale)), max(1, int(height * scale))), "#f4f0e8")
+        y = 0
+        for row in grid(columns):
+            row_height = max(card.height for card in row)
+            if y:
+                image.paste("#121316", (0, int((y-gap)*scale), image.width, int(y*scale)))
+            x = 0
+            for card in row:
+                if x:
+                    image.paste("#121316", (int((x-gap)*scale), int(y*scale), int(x*scale), int((y+row_height)*scale)))
+                left, top = int(x*scale), int(y*scale)
+                size = (max(1, int((x+card.width)*scale)-left),
+                        max(1, int((y+card.height)*scale)-top))
+                image.paste(card if scale == 1 else card.resize(size, Image.Resampling.LANCZOS), (left, top))
+                x += card.width + gap
+            y += row_height + gap
     output = Path(__file__).parent / "output"
     output.mkdir(exist_ok=True)
     path = output / ("180im-preview.png" if post_id == "preview" else f"180im-{post_id}.png")
@@ -448,7 +551,7 @@ def render_day(rows, date):
         return lines
 
     layout = []
-    height = 664
+    height = 664 if rows else 826
     for row in rows:
         number = str(row[0]).strip().lstrip("0") if len(row) > 1 else ""
         subject = row[1] if len(row) > 1 else row[0]
@@ -509,6 +612,8 @@ def render_day(rows, date):
     for x, text in [(51, "ВРЕМЯ"), (242, "ДИСЦИПЛИНА"), (930, "АУД.")]:
         draw.text((x, 620), text, ink, body(34), anchor="lm", stroke_width=1)
 
+    if not layout:
+        draw.text((51, 748), "В документе пары не указаны", muted, body(42), anchor="lm")
     y = 664
     for number, gap, entries, content_h, block_h in layout:
         if gap:
@@ -581,8 +686,8 @@ def process_post(post, persist=True):
         if persist:
             save_last(post["id"])
         return
-    schedules = [(date, rows) for date, rows in extract_post_schedule(post) if rows]
-    if schedules:
+    schedules = extract_post_schedule(post)
+    if any(rows for _, rows in schedules):
         if any(not date for date, _ in schedules):
             raise RuntimeError(f"post {post['id']} date: schedule date not found")
         image = render_schedules(schedules, post["id"])
@@ -648,13 +753,13 @@ def send_latest_schedule_test(max_posts=40, max_downloads=2, time_limit=150):
             for a in post.get("attachments", [])
         ))
         try:
-            schedules = [(date, rows) for date, rows in extract_post_schedule(post) if rows]
+            schedules = extract_post_schedule(post)
         except Exception as exc:
             stage = "date" if "date:" in str(exc) or "schedule date" in str(exc) else "download-or-parse"
             LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=%s",
                       len(posts), len(all_candidates), downloads, post["id"], stage)
             raise RuntimeError(f"post {post['id']} {stage}: {safe_error(exc)}") from None
-        if not schedules or any(not date for date, _ in schedules):
+        if not any(rows for _, rows in schedules) or any(not date for date, _ in schedules):
             LOG.error("Latest candidate failed: posts=%s candidates=%s downloads=%s post=%s stage=parse",
                       len(posts), len(all_candidates), downloads, post["id"])
             raise RuntimeError(f"post {post['id']} parse: group, date, or lessons not found")
