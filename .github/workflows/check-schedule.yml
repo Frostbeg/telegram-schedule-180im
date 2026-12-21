@@ -18,6 +18,7 @@ on:
           - status
           - enable
           - disable
+          - menu
         default: none
 
 permissions:
@@ -58,7 +59,49 @@ jobs:
             fi
             echo "Configured Telegram group matches the schedule link."
           fi
-          python bot.py --webhook "$WEBHOOK_OPERATION"
+          if [ "$WEBHOOK_OPERATION" = menu ]; then
+            python - <<'PYMENU'
+          import os
+          import requests
+
+          def telegram(method, data=None):
+              try:
+                  response = requests.post(
+                      f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/{method}",
+                      json=data or {}, timeout=15, allow_redirects=False,
+                  )
+                  result = response.json()
+              except (requests.RequestException, ValueError):
+                  raise SystemExit(f"Telegram {method} was unavailable") from None
+              if not response.ok or not isinstance(result, dict) or not result.get("ok"):
+                  raise SystemExit(f"Telegram {method} failed (HTTP {response.status_code})")
+              return result["result"]
+
+          if telegram("getMe").get("username", "").casefold() != "bsk_raspisanie180_bot":
+              raise SystemExit("Configured bot is not the intended schedule bot")
+          scope = {"type": "chat", "chat_id": int(os.environ["CHAT_ID"])}
+          wanted = {"command": "start", "description": "Последнее расписание 180Им"}
+          for language in ("", "ru"):
+              params = {"scope": scope, "language_code": language}
+              existing = telegram("getMyCommands", params)
+              if not existing and language:
+                  continue  # Regional UI inherits the chat-wide default.
+              if not existing:
+                  existing = telegram("getMyCommands", {"scope":{"type":"all_group_chats"}})
+              if not existing:
+                  existing = telegram("getMyCommands", {"scope":{"type":"default"}})
+              new = [wanted] + [item for item in existing if item["command"] != "start"]
+              if new != existing or not telegram("getMyCommands", params):
+                  if telegram("setMyCommands", {**params, "commands": new}) is not True:
+                      raise SystemExit("Telegram did not confirm the command list")
+              verified = telegram("getMyCommands", params)
+              if wanted not in verified:
+                  raise SystemExit("Could not verify the command list")
+          print("Telegram verified /start in the command menu of the configured group.")
+          PYMENU
+          else
+            python bot.py --webhook "$WEBHOOK_OPERATION"
+          fi
   check:
     if: github.event_name != 'workflow_dispatch' || inputs.webhook_operation == '' || inputs.webhook_operation == 'none'
     runs-on: ubuntu-latest
