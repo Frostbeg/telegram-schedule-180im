@@ -22,6 +22,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 LOG = logging.getLogger("schedule-bot")
 API = "https://api.vk.com/method"
 STATE = Path(os.getenv("STATE_FILE", "state.json"))
+TELEGRAM_START = "/start@bsk_raspisanie180_bot"
+TELEGRAM_COMMAND_MAX_AGE = 3600
 
 
 def env(name):
@@ -669,15 +671,110 @@ def send_telegram(path, post):
         raise RuntimeError(f"Telegram HTTP {response.status_code}: {detail}")
 
 
+def load_state():
+    try:
+        data = json.loads(STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state_fields(**fields):
+    data = load_state()
+    data.update(fields)
+    # Atomic replacement preserves the two independent progress markers.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE.parent,
+                                         prefix=".state-", delete=False) as output:
+            tmp = Path(output.name)
+            json.dump(data, output)
+        tmp.replace(STATE)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def load_last():
     try:
-        return int(json.loads(STATE.read_text()).get("last_post_id", 0))
-    except (OSError, ValueError, TypeError):
+        return int(load_state().get("last_post_id", 0))
+    except (ValueError, TypeError):
         return 0
 
 
 def save_last(post_id):
-    STATE.write_text(json.dumps({"last_post_id": post_id}))
+    save_state_fields(last_post_id=post_id)
+
+
+def telegram_updates(offset):
+    endpoint = f"https://api.telegram.org/bot{env('TG_TOKEN')}/getUpdates"
+    try:
+        response = requests.post(endpoint, json={
+            "offset": offset, "limit": 100, "timeout": 0, "allowed_updates": ["message"],
+        }, timeout=15)
+    except requests.RequestException:
+        raise RuntimeError("Telegram getUpdates network request failed") from None
+    if not response.ok:
+        raise RuntimeError(f"Telegram getUpdates HTTP {response.status_code}")
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError("Telegram getUpdates returned invalid JSON") from None
+    if not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("result"), list):
+        raise RuntimeError("Telegram getUpdates returned an invalid response")
+    return data["result"]
+
+
+def is_schedule_command(message, chat_id, now):
+    chat = message.get("chat", {})
+    sender = message.get("from", {})
+    stamp = message.get("date")
+    return (
+        chat.get("type") in ("group", "supergroup")
+        and str(chat.get("id")) == str(chat_id)
+        and not sender.get("is_bot")
+        and isinstance(stamp, int) and -60 <= now - stamp <= TELEGRAM_COMMAND_MAX_AGE
+        and (message.get("text") or "").strip().casefold() == TELEGRAM_START
+    )
+
+
+def check_telegram_commands():
+    """Reply once per batch to fresh requests from only the configured group."""
+    chat = env("CHAT_ID")
+    now = time.time()
+    state = load_state()
+    try:
+        last_update = float(state.get("telegram_update_seen_at", 0))
+        offset = max(0, int(state.get("telegram_update_offset", 0)))
+        # After a week without updates Telegram may choose a new random ID.
+        if now - last_update >= 6 * 86400:
+            offset = 0
+    except (ValueError, TypeError):
+        offset = 0
+    updates = [u for u in telegram_updates(offset)
+               if isinstance(u, dict) and isinstance(u.get("update_id"), int)
+               and u["update_id"] >= offset]
+    if not updates:
+        return
+    if any(is_schedule_command(u.get("message") or {}, chat, now) for u in updates):
+        # Latest posted attachment, fail closed if it cannot be parsed.
+        send_latest_schedule_test(max_downloads=1)
+        LOG.info("Answered schedule command in configured group")
+    # Confirm only after the send succeeds; GitHub Actions persists state.json.
+    save_state_fields(telegram_update_offset=max(u["update_id"] for u in updates) + 1,
+                      telegram_update_seen_at=int(now))
+
+
+def run_scheduled_checks():
+    """Keep automatic announcements independent of incoming command polling."""
+    errors = []
+    for label, check in (("VK", check_once), ("Telegram commands", check_telegram_commands)):
+        try:
+            check()
+        except Exception as exc:
+            errors.append(f"{label}: {safe_error(exc)}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 def process_post(post, persist=True):
@@ -800,6 +897,10 @@ def main():
         except Exception as exc:
             # Never include tracebacks: requests exceptions may contain credential URLs.
             LOG.error("Polling failed: %s", safe_error(exc))
+        try:
+            check_telegram_commands()
+        except Exception as exc:
+            LOG.error("Telegram commands failed: %s", safe_error(exc))
         time.sleep(interval)
 
 
@@ -831,7 +932,7 @@ if __name__ == "__main__":
             send_telegram(image, {"id": "test"})
             LOG.info("Test image sent for 180Им, date=%s", schedule_date or "unknown")
         elif args.check_once:
-            check_once()
+            run_scheduled_checks()
         elif args.send_latest_test:
             send_latest_schedule_test()
         else:
