@@ -48,7 +48,17 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           SCHEDULE_SYNC_SECRET: ${{ secrets.SCHEDULE_SYNC_SECRET }}
           SCHEDULE_WEBHOOK_SECRET: ${{ secrets.SCHEDULE_WEBHOOK_SECRET }}
-        run: python bot.py --webhook "$WEBHOOK_OPERATION"
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          INSTANT_CHAT_ID: ${{ secrets.SCHEDULE_EXPECTED_CHAT }}
+        run: |
+          if [ "$WEBHOOK_OPERATION" != disable ]; then
+            if [ -z "$CHAT_ID" ] || [ "$CHAT_ID" != "$INSTANT_CHAT_ID" ]; then
+              echo "The schedule link does not match the configured Telegram group. No settings changed." >&2
+              exit 1
+            fi
+            echo "Configured Telegram group matches the schedule link."
+          fi
+          python bot.py --webhook "$WEBHOOK_OPERATION"
   check:
     if: github.event_name != 'workflow_dispatch' || inputs.webhook_operation == '' || inputs.webhook_operation == 'none'
     runs-on: ubuntu-latest
