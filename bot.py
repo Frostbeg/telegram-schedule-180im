@@ -669,6 +669,92 @@ def send_telegram(path, post):
         detail = " ".join(str(result.get("description", "Telegram API error")).split())
         detail = redact_secrets(detail)
         raise RuntimeError(f"Telegram HTTP {response.status_code}: {detail}")
+    return result.get("result") if isinstance(result.get("result"), dict) else None
+
+
+# Fixed to this bot's dedicated Worker so credentials cannot be redirected by a workflow input.
+SCHEDULE_WORKER = "https://bsk-180im-schedule.pro2341dfgh.workers.dev"
+
+
+def telegram_webhook_call(method, parameters=None):
+    if method not in ("getWebhookInfo", "setWebhook", "deleteWebhook"):
+        raise ValueError("Invalid webhook operation")
+    endpoint = f"https://api.telegram.org/bot{env('TG_TOKEN')}/{method}"
+    try:
+        response = requests.post(endpoint, json=parameters or {}, timeout=15)
+        result = response.json()
+    except (requests.RequestException, ValueError):
+        raise RuntimeError(f"Telegram {method} unavailable") from None
+    if not response.ok or not isinstance(result, dict) or not result.get("ok"):
+        raise RuntimeError(f"Telegram {method} failed (HTTP {response.status_code})")
+    return result.get("result")
+
+
+def sync_schedule_reference(message, post_id):
+    secret = os.getenv("SCHEDULE_SYNC_SECRET")
+    if not secret or not isinstance(message, dict):
+        return
+    photo = message.get("photo") or []
+    file_id = photo[-1].get("file_id") if photo else None
+    message_id = message.get("message_id")
+    if not file_id and not message_id:
+        LOG.warning("No media reference returned by Telegram for VK post %s", post_id)
+        return
+    for attempt in range(3):
+        try:
+            response = requests.post(SCHEDULE_WORKER + "/schedule",
+                json={"post_id": post_id, "file_id": file_id, "message_id": message_id},
+                headers={"Authorization": f"Bearer {secret}"}, timeout=8, allow_redirects=False)
+            if response.status_code == 204:
+                LOG.info("Updated instant schedule reference for VK post %s", post_id)
+                return
+            if response.status_code < 500 and response.status_code != 429:
+                break
+        except requests.RequestException:
+            pass
+        if attempt < 2:
+            time.sleep(attempt + 1)
+    # A cache outage must not cause another publication to the Telegram group.
+    LOG.warning("Instant schedule cache update failed for VK post %s", post_id)
+
+
+def configure_schedule_webhook(operation):
+    current = telegram_webhook_call("getWebhookInfo")
+    if not isinstance(current, dict) or not isinstance(current.get("url"), str):
+        raise RuntimeError("Missing webhook state from Telegram")
+    url = SCHEDULE_WORKER + "/telegram"
+    if current["url"] and current["url"] != url:
+        raise RuntimeError("A different Telegram webhook is active; current configuration not changed")
+    if operation == "status":
+        LOG.info("Instant schedule webhook is %s; pending updates=%s",
+                 "enabled" if current["url"] == url else "disabled", current.get("pending_update_count"))
+        return
+    if operation == "disable":
+        if current["url"] and not telegram_webhook_call("deleteWebhook", {"drop_pending_updates": False}):
+            raise RuntimeError("Telegram did not confirm disabling the webhook")
+        if telegram_webhook_call("getWebhookInfo").get("url"):
+            raise RuntimeError("Telegram webhook remains configured")
+        LOG.info("Instant webhook disabled; the standard polling mode can resume")
+        return
+    if operation != "enable":
+        raise RuntimeError("Unknown Telegram webhook operation")
+    sync_secret, hook_secret = env("SCHEDULE_SYNC_SECRET"), env("SCHEDULE_WEBHOOK_SECRET")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", hook_secret):
+        raise RuntimeError("Invalid webhook secret configuration")
+    try:
+        response = requests.get(SCHEDULE_WORKER + "/schedule",
+            headers={"Authorization": f"Bearer {sync_secret}"}, timeout=10, allow_redirects=False)
+        ready = response.status_code == 200 and response.json().get("ready") is True
+    except (requests.RequestException, ValueError):
+        raise RuntimeError("Could not verify the instant schedule Worker") from None
+    if not ready:
+        raise RuntimeError("Instant schedule Worker has no confirmed latest schedule; polling was left on")
+    if not telegram_webhook_call("setWebhook", {"url": url, "secret_token": hook_secret,
+            "allowed_updates": ["message"], "max_connections": 1, "drop_pending_updates": False}):
+        raise RuntimeError("Telegram did not confirm enabling the webhook")
+    if telegram_webhook_call("getWebhookInfo").get("url") != url:
+        raise RuntimeError("Telegram did not report the expected webhook")
+    LOG.info("Instant schedule webhook enabled; no Telegram message sent by setup")
 
 
 def load_state():
@@ -714,6 +800,11 @@ def telegram_updates(offset):
         }, timeout=15)
     except requests.RequestException:
         raise RuntimeError("Telegram getUpdates network request failed") from None
+    if response.status_code == 409 and os.getenv("SCHEDULE_SYNC_SECRET"):
+        info = telegram_webhook_call("getWebhookInfo")
+        if isinstance(info, dict) and info.get("url") == SCHEDULE_WORKER + "/telegram":
+            LOG.info("Telegram commands handled by the instant webhook")
+            return []
     if not response.ok:
         raise RuntimeError(f"Telegram getUpdates HTTP {response.status_code}")
     try:
@@ -788,8 +879,10 @@ def process_post(post, persist=True):
         if any(not date for date, _ in schedules):
             raise RuntimeError(f"post {post['id']} date: schedule date not found")
         image = render_schedules(schedules, post["id"])
-        send_telegram(image, post)
+        sent = send_telegram(image, post)
         LOG.info("Sent schedule from VK post %s", post["id"])
+        if persist:
+            sync_schedule_reference(sent, post["id"])
     else:
         LOG.info("No 180Им schedule in VK post %s", post["id"])
     if persist:
@@ -922,9 +1015,12 @@ if __name__ == "__main__":
     parser.add_argument("--test-send", metavar="DOCX", help="Send schedule from this DOCX once; do not poll VK or access state.json")
     parser.add_argument("--check-once", action="store_true", help="Check VK once, process new posts, and exit")
     parser.add_argument("--send-latest-test", action="store_true", help="Send latest schedule found on VK once; do not read or modify state.json")
+    parser.add_argument("--webhook", choices=("status", "enable", "disable"))
     args = parser.parse_args()
     try:
-        if args.test_send:
+        if args.webhook:
+            configure_schedule_webhook(args.webhook)
+        elif args.test_send:
             schedule_date, lessons = extract_docx_schedule(Path(args.test_send).read_bytes())
             if not lessons:
                 raise RuntimeError("No schedule rows for group 180Им were found in the DOCX.")
