@@ -561,5 +561,80 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual(lessons[0][2], "47")
 
 
+
+class TelegramCommandTests(unittest.TestCase):
+    def test_command_is_group_only_and_recipients_are_not_taken_from_updates(self):
+        import bot
+        now = 1700000100
+        msg = {"date": now, "chat": {"id": -55, "type": "supergroup"},
+               "from": {"is_bot": False}, "text": "/start@bsk_raspisanie180_bot"}
+        self.assertTrue(bot.is_schedule_command(msg, "-55", now))
+        for overrides in (
+            {"text": "/start"}, {"text": "/start@other_bot"},
+            {"text": "/start@bsk_raspisanie180_bot extra"},
+            {"chat": {"id": -56, "type": "supergroup"}},
+            {"chat": {"id": -55, "type": "private"}},
+            {"from": {"is_bot": True}},
+            {"date": now - bot.TELEGRAM_COMMAND_MAX_AGE - 1},
+        ):
+            self.assertFalse(bot.is_schedule_command({**msg, **overrides}, "-55", now))
+
+    def test_batch_replies_once_and_persists_offset_without_overwriting_vk(self):
+        import bot
+        from tempfile import TemporaryDirectory
+        now = 1700000100
+        msg = {"date": now, "chat": {"id": -55, "type": "group"},
+               "text": "/start@BSK_RASPISANIE180_BOT"}
+        updates = [{"update_id": 100, "message": msg},
+                   {"update_id": 101, "message": msg},
+                   {"update_id": 102, "message": {"text": "ignore"}}]
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text('{"last_post_id":1191}')
+            with (patch.object(bot, "STATE", state),
+                  patch.dict(os.environ, {"CHAT_ID": "-55"}),
+                  patch("bot.time.time", return_value=now),
+                  patch("bot.telegram_updates", return_value=updates) as poll,
+                  patch("bot.send_latest_schedule_test") as reply):
+                bot.check_telegram_commands()
+                bot.check_telegram_commands()  # stale repeated update must not reply
+                self.assertEqual(poll.call_args_list[0].args, (0,))
+                self.assertEqual(poll.call_args_list[1].args, (103,))
+                reply.assert_called_once_with(max_downloads=1)
+                bot.save_last(1192)
+                self.assertEqual(bot.load_state()["telegram_update_offset"], 103)
+                self.assertEqual(bot.load_last(), 1192)
+
+    def test_send_failure_can_retry_and_vk_checks_keep_running(self):
+        import bot
+        now = 1700000100
+        update = {"update_id": 100, "message": {
+            "date": now, "chat": {"id": -55, "type": "group"},
+            "text": bot.TELEGRAM_START}}
+        with (patch.dict(os.environ, {"CHAT_ID": "-55"}),
+              patch("bot.load_state", return_value={"last_post_id": 1191}),
+              patch("bot.time.time", return_value=now),
+              patch("bot.telegram_updates", return_value=[update]),
+              patch("bot.send_latest_schedule_test", side_effect=RuntimeError("Telegram busy")),
+              patch("bot.save_state_fields") as save,
+              patch("bot.check_once") as vk):
+            with self.assertRaisesRegex(RuntimeError, "Telegram commands: Telegram busy"):
+                bot.run_scheduled_checks()
+            vk.assert_called_once()
+            save.assert_not_called()
+
+    def test_get_updates_requests_only_messages_and_does_not_leak_secret(self):
+        import bot
+        with (patch.dict(os.environ, {"TG_TOKEN": "fake-secret"}),
+              patch("bot.requests.post") as request):
+            request.return_value.json.return_value = {"ok": True, "result": []}
+            self.assertEqual(bot.telegram_updates(42), [])
+            self.assertEqual(request.call_args.kwargs["json"], {
+                "offset": 42, "limit": 100, "timeout": 0, "allowed_updates": ["message"]})
+            request.side_effect = bot.requests.ConnectionError("url with fake-secret")
+            with self.assertRaisesRegex(RuntimeError, "^Telegram getUpdates network request failed$"):
+                bot.telegram_updates(42)
+
+
 if __name__ == "__main__":
     unittest.main()
